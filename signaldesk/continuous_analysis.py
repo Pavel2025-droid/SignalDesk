@@ -1,0 +1,376 @@
+"""Supervise quote-only research, calendar analysis and Telegram continuously.
+
+No order-enabling switch is accepted. Each child has a bounded run, while the
+supervisor renews research until the explicit stop file is written.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+from datetime import datetime, timezone
+import io
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+from .instance import InstanceLock
+from .night import atomic_json
+from .telegram_notify import data_folder
+
+
+def inspect_windows_process(pid):
+    """Read one process identity; never expose its command line in status/logs."""
+    if os.name!='nt' or type(pid) is not int or pid<=0:
+        raise ValueError('Windows process identity required')
+    script = """[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$taskProcess = Get-CimInstance Win32_Process -Filter 'ProcessId = PID_VALUE'
+if ($null -eq $taskProcess) { exit 3 }
+[ordered]@{pid=$taskProcess.ProcessId; executable=$taskProcess.ExecutablePath;
+command_line=$taskProcess.CommandLine; created_at=$taskProcess.CreationDate.ToUniversalTime().ToString('o')} | ConvertTo-Json -Compress
+""".replace('PID_VALUE',str(pid))
+    result=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',script],
+        stdin=subprocess.DEVNULL,capture_output=True,text=True,encoding='utf-8',timeout=8,
+        creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    if result.returncode==3:
+        raise ProcessLookupError('Recorded process is no longer present')
+    if result.returncode or len(result.stdout)>64000:
+        raise ValueError('Process identity unavailable')
+    info=json.loads(result.stdout)
+    info['created_ts']=datetime.fromisoformat(info['created_at'].replace('Z','+00:00')).timestamp()
+    return info
+
+
+def windows_argv(command_line):
+    if not isinstance(command_line,str) or not command_line or len(command_line)>32768 or os.name!='nt':
+        raise ValueError('Windows command line required')
+    count=ctypes.c_int()
+    parser=ctypes.windll.shell32.CommandLineToArgvW
+    parser.argtypes=[ctypes.c_wchar_p,ctypes.POINTER(ctypes.c_int)]
+    parser.restype=ctypes.POINTER(ctypes.c_wchar_p)
+    args=parser(command_line,ctypes.byref(count))
+    if not args:
+        raise ValueError('Process command line could not be parsed')
+    try:
+        return [args[index] for index in range(count.value)]
+    finally:
+        release=ctypes.windll.kernel32.LocalFree
+        release.argtypes=[ctypes.c_void_p]
+        release.restype=ctypes.c_void_p
+        release(ctypes.cast(args,ctypes.c_void_p))
+
+
+def identity_matches(info, name, started, har, folder, python):
+    """Require exact source/module/executable and a non-reused creation time."""
+    if (type(started) not in (int,float) or not math.isfinite(started) or
+            type(info.get('created_ts')) not in (int,float) or
+            not math.isfinite(info['created_ts']) or abs(info['created_ts']-started)>5 or
+            Path(info.get('executable','')).resolve()!=Path(python).resolve()):
+        return False
+    args=windows_argv(info.get('command_line'))
+    def option(flag):
+        if args.count(flag)!=1:
+            return None
+        position=args.index(flag)
+        return args[position+1] if position+1<len(args) else None
+    if option('-m')!={'quotes':'signaldesk.night','telegram':'signaldesk.telegram_notify',
+                     'calendar':'signaldesk.calendar_worker'}[name]:
+        return False
+    source=option('--source' if name=='calendar' else '--folder')
+    if source is None or Path(source).resolve()!=Path(folder).resolve():
+        return False
+    if any(flag in args for flag in ('--allow-demo-orders','--progressive','--reset-risk','--restart-progression','--stop')):
+        return False
+    if name=='quotes':
+        value=option('--har')
+        if option('--max-trades')!='0' or value is None or Path(value).resolve()!=Path(har).resolve():
+            return False
+    return True
+
+
+class WindowsProcess:
+    """Attach with read/wait rights only; no terminate or other mutation API."""
+    def __init__(self,pid,created_ts):
+        from ctypes import wintypes
+        if os.name!='nt':
+            raise ValueError('Windows process handle required')
+        self.pid=pid;self.returncode=None
+        self.api=ctypes.WinDLL('kernel32',use_last_error=True)
+        self.api.OpenProcess.argtypes=[wintypes.DWORD,wintypes.BOOL,wintypes.DWORD]
+        self.api.OpenProcess.restype=wintypes.HANDLE
+        self.api.CloseHandle.argtypes=[wintypes.HANDLE]
+        self.api.GetProcessTimes.argtypes=[wintypes.HANDLE]+[ctypes.POINTER(wintypes.FILETIME)]*4
+        self.api.GetExitCodeProcess.argtypes=[wintypes.HANDLE,ctypes.POINTER(wintypes.DWORD)]
+        self.api.WaitForSingleObject.argtypes=[wintypes.HANDLE,wintypes.DWORD]
+        self.api.WaitForSingleObject.restype=wintypes.DWORD
+        self.handle=self.api.OpenProcess(0x00100000|0x1000,False,pid)  # SYNCHRONIZE + QUERY_LIMITED_INFORMATION
+        if not self.handle:
+            raise OSError('Read-only process handle unavailable')
+        creation,exit_time,kernel,user=(wintypes.FILETIME() for _ in range(4))
+        if not self.api.GetProcessTimes(self.handle,ctypes.byref(creation),ctypes.byref(exit_time),ctypes.byref(kernel),ctypes.byref(user)):
+            self.close();raise OSError('Process creation time unavailable')
+        actual=((creation.dwHighDateTime<<32)|creation.dwLowDateTime)/10_000_000-11644473600
+        if abs(actual-created_ts)>1:
+            self.close();raise ValueError('Process identity changed during adoption')
+
+    def poll(self):
+        from ctypes import wintypes
+        if self.returncode is not None:
+            return self.returncode
+        waited=self.api.WaitForSingleObject(self.handle,0)
+        if waited==258:
+            return None
+        if waited!=0:
+            raise OSError('Process wait state unavailable')
+        code=wintypes.DWORD()
+        if not self.api.GetExitCodeProcess(self.handle,ctypes.byref(code)):
+            raise OSError('Process exit state unavailable')
+        self.returncode=code.value
+        return self.returncode
+
+    def wait(self,timeout):
+        if self.api.WaitForSingleObject(self.handle,max(0,int(timeout*1000)))==258:
+            raise subprocess.TimeoutExpired('adopted-analysis-child',timeout)
+        return self.poll()
+
+    def close(self):
+        if getattr(self,'handle',None):
+            self.api.CloseHandle(self.handle);self.handle=None
+
+
+def child_commands(har, folder, now, *, python=None, segment_seconds=43200):
+    if type(segment_seconds) is not int or not 60<=segment_seconds<=43200:
+        raise ValueError('Research segments must last between one minute and twelve hours')
+    prefix = [python or sys.executable,'-u','-B','-X','utf8','-E','-s','-m']
+    deadline = now+segment_seconds
+    return {
+        'quotes':prefix+['signaldesk.night','--har',str(har),'--folder',str(folder),
+            '--deadline',str(deadline),'--max-trades','0','--min-payout','92'],
+        'telegram':prefix+['signaldesk.telegram_notify','--folder',str(folder),
+            '--duration',str(segment_seconds)],
+        'calendar':prefix+['signaldesk.calendar_worker','--source',str(folder),
+            '--deadline',str(deadline)],
+    }
+
+
+class Supervisor:
+    def __init__(self, har, folder, root, *, popen=None, clock=None,adopt_current=False,
+                 inspector=None,adopter=None):
+        self.har,self.folder,self.root = Path(har).resolve(),Path(folder).resolve(),Path(root).resolve()
+        self.popen,self.clock = popen or subprocess.Popen,clock or time.time
+        self.children = {}
+        self.stop = self.root/'continuous.stop.request'
+        self.started = self.clock()
+        self.workspace = Path(__file__).resolve().parent.parent
+        self.segment = 43200
+        self.auth_fingerprint = None
+        self.adoption_blocked = {}
+        self.inspector,self.adopter = inspector or inspect_windows_process,adopter or WindowsProcess
+        if adopt_current:
+            self._adopt_saved()
+
+    def _har_fingerprint(self):
+        try:
+            stat=self.har.stat()
+            return [stat.st_mtime_ns,stat.st_size]
+        except OSError:
+            return None
+
+    def _adopt_saved(self):
+        path=self.root/'continuous_status.json'
+        try:
+            if path.stat().st_size>64000:
+                raise ValueError()
+            saved=json.loads(path.read_text(encoding='utf-8'))
+            if (saved.get('mode')!='CONTINUOUS_ANALYSIS_ONLY' or saved.get('trading_enabled') is not False or
+                    Path(saved.get('source_folder','')).resolve()!=self.folder):
+                raise ValueError()
+            services=saved['services']
+        except (OSError,ValueError,TypeError,KeyError):
+            raise ValueError('No matching continuous analysis state to adopt') from None
+        old_start=saved.get('started_at')
+        if type(old_start) in (int,float) and math.isfinite(old_start) and old_start<=self.started:
+            self.started=old_start
+        for name in ('quotes','telegram','calendar'):
+            record=services.get(name,{})
+            if name=='quotes' and record.get('state')=='auth_required':
+                self.auth_fingerprint=record.get('auth_har_fingerprint')
+            pid=record.get('pid')
+            if pid is None:
+                retry=record.get('retry_at')
+                if (record.get('state') in ('retry_wait','start_failed') and
+                        type(retry) in (int,float) and math.isfinite(retry)):
+                    out,err=io.BytesIO(),io.BytesIO();out.close();err.close()
+                    self.children[name]=dict(process=None,started=record.get('started_at',self.clock()),
+                        stdout=out,stderr=err,closed=True,failures=record.get('failures',1),retry_at=retry,
+                        har_fingerprint=self._har_fingerprint())
+                continue
+            try:
+                if type(pid) is not int or pid<=0:
+                    raise ValueError()
+                info=self.inspector(pid)
+                if info.get('pid')!=pid or not identity_matches(info,name,record.get('started_at'),
+                        self.har,self.folder,sys.executable):
+                    raise ValueError()
+                process=self.adopter(pid,info['created_ts'])
+                self.children[name]=dict(process=process,started=record['started_at'],stdout=io.BytesIO(),
+                    stderr=io.BytesIO(),failures=0,adopted=True,
+                    har_fingerprint=record.get('auth_har_fingerprint',self._har_fingerprint()))
+            except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+                # Never create another collector above an unverified old PID.
+                self.adoption_blocked[name]=dict(state='adoption_unverified',pid=pid)
+
+    def _quote_status(self,state):
+        try:
+            path=self.folder/'status.json'
+            if path.stat().st_size>64000:
+                return None
+            status=json.loads(path.read_text(encoding='utf-8'))
+            stamp=datetime.fromisoformat(status['at_utc'].replace('Z','+00:00')).timestamp()
+            return status if stamp>=state['started'] else None
+        except (OSError,ValueError,TypeError,KeyError):
+            return None
+
+    def tick(self):
+        now = self.clock()
+        commands = child_commands(self.har,self.folder,now,segment_seconds=self.segment)
+        statuses = {}
+        for name,command in commands.items():
+            if name in self.adoption_blocked:
+                statuses[name]=dict(self.adoption_blocked[name])
+                continue
+            state = self.children.get(name)
+            process=state.get('process') if state else None
+            if name=='quotes' and state:
+                quote_status=self._quote_status(state)
+                if quote_status and quote_status.get('state')=='auth_required' and self.auth_fingerprint is None:
+                    self.auth_fingerprint=state.get('har_fingerprint',self._har_fingerprint())
+                elif (quote_status and quote_status.get('state') in ('authenticated','collecting')
+                        and quote_status.get('demo_balance_verified') is True):
+                    self.auth_fingerprint=None
+            if process and process.poll() is None:
+                statuses[name] = dict(state='auth_required' if name=='quotes' and self.auth_fingerprint is not None else 'running',
+                    pid=process.pid,started_at=state['started'])
+                if name=='quotes' and self.auth_fingerprint is not None:
+                    statuses[name]['auth_har_fingerprint']=self.auth_fingerprint
+                continue
+            if state and not state.get('closed'):
+                state['stdout'].close();state['stderr'].close();state['closed']=True
+                state['retry_at'] = now+min(300,5*2**min(state['failures'],6))
+                if process and hasattr(process,'close'):
+                    process.close()
+            if name=='quotes' and self.auth_fingerprint is not None:
+                current=self._har_fingerprint()
+                if current is None or current==self.auth_fingerprint:
+                    statuses[name]=dict(state='auth_required',auth_har_fingerprint=self.auth_fingerprint)
+                    if process:
+                        statuses[name].update(pid=process.pid,started_at=state['started'])
+                    continue
+                self.auth_fingerprint=None
+                if state:
+                    state['retry_at']=now
+            flag = (self.folder/'stop.request' if name=='quotes' else self.root/'telegram'/'stop.request'
+                    if name=='telegram' else self.root/'calendar'/'stop.request')
+            if flag.exists():
+                statuses[name] = dict(state='paused_by_stop_request')
+                continue
+            if name!='quotes' and not (self.folder/'analysis.sqlite3').exists():
+                statuses[name] = dict(state='waiting_for_source')
+                continue
+            if state and now<state.get('retry_at',0):
+                statuses[name] = dict(state='retry_wait',retry_at=state['retry_at'],failures=state['failures'],
+                    started_at=state['started'])
+                continue
+            stamp = datetime.fromtimestamp(now,timezone.utc).strftime('%Y%m%d_%H%M%S')
+            out = (self.folder/(name+'_'+stamp+'_stdout.log')).open('ab',buffering=0)
+            err = (self.folder/(name+'_'+stamp+'_stderr.log')).open('ab',buffering=0)
+            try:
+                process = self.popen(command,cwd=self.workspace,stdin=subprocess.DEVNULL,stdout=out,stderr=err,
+                    creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            except OSError:
+                out.close();err.close()
+                failures=state.get('failures',0)+1 if state else 1
+                retry=now+min(300,5*2**min(failures-1,6))
+                self.children[name]=dict(process=None,started=now,stdout=out,stderr=err,closed=True,
+                    failures=failures,retry_at=retry,har_fingerprint=self._har_fingerprint())
+                statuses[name] = dict(state='start_failed',retry_at=retry,failures=failures,started_at=now)
+                continue
+            failures = (state['failures']+1 if state and now-state['started']<120 else 0)
+            self.children[name] = dict(process=process,started=now,stdout=out,stderr=err,failures=failures,
+                har_fingerprint=self._har_fingerprint())
+            statuses[name] = dict(state='starting',pid=process.pid,started_at=now)
+        result = dict(at_utc=datetime.fromtimestamp(now,timezone.utc).isoformat(),
+            mode='CONTINUOUS_ANALYSIS_ONLY',trading_enabled=False,source_folder=str(self.folder),
+            started_at=self.started,supervisor_pid=os.getpid(),services=statuses,
+            instruction='Continuous while this Windows session is running; stop via continuous.stop.request')
+        atomic_json(self.root/'continuous_status.json',result)
+        return result
+
+    def shutdown(self):
+        for name in self.children:
+            target = self.folder if name=='quotes' else self.root/('telegram' if name=='telegram' else 'calendar')
+            target.mkdir(parents=True,exist_ok=True)
+            (target/'stop.request').write_text('stop\n',encoding='ascii')
+        end = time.monotonic()+20
+        for child in self.children.values():
+            if child.get('process') is None:
+                continue
+            try:
+                child['process'].wait(timeout=max(.1,end-time.monotonic()))
+            except subprocess.TimeoutExpired:
+                pass  # Do not force-kill a process saving its research report.
+            if not child.get('closed'):
+                child['stdout'].close();child['stderr'].close()
+            if hasattr(child['process'],'close'):
+                child['process'].close()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Непрерывная аналитика SignalDesk без торговых заявок.')
+    parser.add_argument('--har',type=Path)
+    parser.add_argument('--folder',type=Path)
+    parser.add_argument('--stop',action='store_true')
+    parser.add_argument('--adopt-current',action='store_true',
+                        help='Verify and adopt existing quote-only children without restarting them')
+    args = parser.parse_args(argv)
+    root = data_folder();root.mkdir(parents=True,exist_ok=True)
+    if args.stop:
+        (root/'continuous.stop.request').write_text('stop\n',encoding='ascii')
+        return 0
+    if args.har is None or not args.har.is_file():
+        parser.error('Укажите существующий HAR демосчёта через --har.')
+    if args.adopt_current and args.folder is None:
+        parser.error('--adopt-current требует явную папку текущей сессии через --folder.')
+    lock = InstanceLock(root/'continuous.lock')
+    if not lock.acquire():
+        print('Непрерывная аналитика уже запущена.')
+        return 1
+    supervisor = None
+    try:
+        folder = (args.folder or root/'analysis'/datetime.now().strftime('continuous_%Y%m%d_%H%M%S')).resolve()
+        folder.mkdir(parents=True,exist_ok=True)
+        targets=(root/'continuous.stop.request',) if args.adopt_current else (
+            root/'continuous.stop.request',folder/'stop.request',root/'telegram'/'stop.request',root/'calendar'/'stop.request')
+        for target in targets:
+            target.unlink(missing_ok=True)
+        atomic_json(root/'active_analysis_session.json',dict(mode='CONTINUOUS_DEMO_ANALYTICS',
+            folder=str(folder),created_at=datetime.now(timezone.utc).isoformat(),trading_enabled=False,
+            max_trades=0,supervisor_pid=os.getpid(),continuous=True))
+        supervisor = Supervisor(args.har,folder,root,adopt_current=args.adopt_current)
+        while not supervisor.stop.exists():
+            supervisor.tick()
+            time.sleep(2)
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if supervisor is not None:
+            supervisor.shutdown()
+        lock.close()
+
+
+if __name__=='__main__':
+    raise SystemExit(main())
