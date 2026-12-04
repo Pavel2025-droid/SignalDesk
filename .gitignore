@@ -1,0 +1,35 @@
+# Local Python environments and generated files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# User sessions, credentials, data and private statistics
+.env
+.env.*
+*.har
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.log
+*.pem
+*.key
+*.lnk
+reports/
+data/
+backups/
+runtime_*.json
+config.json
+
+# Build artifacts and editor state
+release/
+dist/
+build/
+*.zip
+*.zip.*
+.codex/
+.idea/
+.vscode/

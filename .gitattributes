@@ -1,0 +1,7 @@
+* text=auto
+*.py text eol=lf
+*.md text eol=lf
+# Preserve tested Windows script bytes even in GitHub source ZIP downloads.
+*.cmd -text
+*.bat -text
+*.ps1 -text
