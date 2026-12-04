@@ -1,0 +1,3 @@
+event_key,scheduled_ts,published_ts,received_ts,asset_pattern,impact,title,source
+DEMO-CPI,1700000500,,,USD,HIGH,DEMO inflation announcement,SYNTHETIC
+DEMO-ECB,1700002000,,,EUR,HIGH,DEMO ECB decision,SYNTHETIC
