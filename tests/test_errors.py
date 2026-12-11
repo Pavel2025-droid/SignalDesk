@@ -1,5 +1,4 @@
 """Diagnostic codes are stable and logs exclude exception payloads and paths."""
-import logging
 from pathlib import Path
 import tempfile
 import unittest

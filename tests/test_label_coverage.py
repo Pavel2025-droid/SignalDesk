@@ -46,7 +46,7 @@ class LabelCoverageTests(unittest.TestCase):
         self.assertTrue(result['all_expected_totals_match'])
 
     def test_exact_occurrence_keys_prevent_same_timestamp_different_assets_joining(self):
-        created=add_prediction(self.db,asset='ONE')
+        add_prediction(self.db,asset='ONE')
         add_prediction(self.db,asset='TWO')
         self.db.execute("UPDATE predictions SET outcome='LOSS' WHERE asset='TWO'")
         result,rows,_=self.export()

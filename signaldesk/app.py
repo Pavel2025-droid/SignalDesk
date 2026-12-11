@@ -10,7 +10,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
-from . import core
+from . import __version__, core
 from .assistant_ui import AnalysisWindow
 from .chart import aggregate_candles, close_average
 from .errors import read_error_log, record_error
@@ -31,7 +31,7 @@ ORANGE = '#edb353'
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title('Signal Desk 2.6.1 — все активы Pocket Option DEMO')
+        self.title(f'Signal Desk {__version__} — все активы Pocket Option DEMO')
         self.geometry('1280x820')
         self.minsize(1100, 720)
         self.configure(bg=BG)

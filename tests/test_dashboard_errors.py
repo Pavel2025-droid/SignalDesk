@@ -1,6 +1,6 @@
 """Headless section failures must remain identifiable and independent."""
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from signaldesk import app as ui
 

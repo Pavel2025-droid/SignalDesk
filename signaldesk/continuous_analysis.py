@@ -18,7 +18,7 @@ import sys
 import time
 
 from .instance import InstanceLock
-from .night import atomic_json
+from .atomic_status import atomic_json
 from .telegram_notify import data_folder
 
 
@@ -189,7 +189,11 @@ class Supervisor:
                     Path(saved.get('source_folder','')).resolve()!=self.folder):
                 raise ValueError()
             services=saved['services']
-        except (OSError,ValueError,TypeError,KeyError):
+            if not isinstance(services,dict) or any(
+                    not isinstance(services.get(name,{}),dict)
+                    for name in ('quotes','telegram','calendar')):
+                raise ValueError()
+        except (OSError,ValueError,TypeError,KeyError,AttributeError):
             raise ValueError('No matching continuous analysis state to adopt') from None
         old_start=saved.get('started_at')
         if type(old_start) in (int,float) and math.isfinite(old_start) and old_start<=self.started:
@@ -219,6 +223,10 @@ class Supervisor:
                 self.children[name]=dict(process=process,started=record['started_at'],stdout=io.BytesIO(),
                     stderr=io.BytesIO(),failures=0,adopted=True,
                     har_fingerprint=record.get('auth_har_fingerprint',self._har_fingerprint()))
+            except ProcessLookupError:
+                # The inspector positively established that the old PID is
+                # absent. Renew this service on the next tick as after an exit.
+                continue
             except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
                 # Never create another collector above an unverified old PID.
                 self.adoption_blocked[name]=dict(state='adoption_unverified',pid=pid)
@@ -352,6 +360,8 @@ def main(argv=None):
     try:
         folder = (args.folder or root/'analysis'/datetime.now().strftime('continuous_%Y%m%d_%H%M%S')).resolve()
         folder.mkdir(parents=True,exist_ok=True)
+        # Validate adoption before changing the published session or stop flags.
+        supervisor = Supervisor(args.har,folder,root,adopt_current=args.adopt_current)
         targets=(root/'continuous.stop.request',) if args.adopt_current else (
             root/'continuous.stop.request',folder/'stop.request',root/'telegram'/'stop.request',root/'calendar'/'stop.request')
         for target in targets:
@@ -359,7 +369,6 @@ def main(argv=None):
         atomic_json(root/'active_analysis_session.json',dict(mode='CONTINUOUS_DEMO_ANALYTICS',
             folder=str(folder),created_at=datetime.now(timezone.utc).isoformat(),trading_enabled=False,
             max_trades=0,supervisor_pid=os.getpid(),continuous=True))
-        supervisor = Supervisor(args.har,folder,root,adopt_current=args.adopt_current)
         while not supervisor.stop.exists():
             supervisor.tick()
             time.sleep(2)

@@ -13,17 +13,19 @@ import json
 import math
 import os
 from pathlib import Path
-import queue
 import re
 import secrets
 import shutil
 import sqlite3
+import sys
 import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
 
 import websocket
 from . import live
+from .clock_health import ClockMonitor
+from .atomic_status import atomic_json
 from .instance import InstanceLock
 from .staking import ProgressionPlan, PROGRESSION_STAKES, LEGACY_PROGRESSION_STAKES
 
@@ -63,13 +65,6 @@ CREATE TABLE IF NOT EXISTS asset_payout_events(asset TEXT,ts REAL,payout REAL,av
 CREATE INDEX IF NOT EXISTS prediction_due ON predictions(status,due);
 CREATE INDEX IF NOT EXISTS asset_payout_event_time ON asset_payout_events(asset,ts);
 '''
-
-
-def atomic_json(path, value):
-    path = Path(path)
-    temp = path.with_suffix('.tmp')
-    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
-    temp.replace(path)
 
 
 class Decoder:
@@ -175,13 +170,24 @@ class Research:
             self.db.execute('DELETE FROM market_assets')
 
     def add(self, quotes, received):
+        inserted = 0
+        promoted_minutes = set()
         with self.db:
             for q in quotes:
                 cursor = self.db.execute('INSERT OR IGNORE INTO quotes VALUES (?,?,?,?,?,?)',
                     (q['asset'], q['ts'], q['price'], q['kind'], received, q['raw_ts']))
                 if not cursor.rowcount:
+                    # A replayed history point is not evidence that the same
+                    # point was seen live. Promote only on the first actual
+                    # stream receipt, retaining its causal receipt timestamp.
+                    if q['kind'] == 'stream':
+                        promoted = self.db.execute('''UPDATE quotes SET price=?,kind='stream',received=?,raw_ts=?
+                            WHERE asset=? AND ts=? AND kind='history' ''',
+                            (q['price'], received, q['raw_ts'], q['asset'], q['ts'])).rowcount
+                        if promoted:
+                            promoted_minutes.add((q['asset'], int(q['ts'] // 60) * 60))
                     continue
-                self.total_quotes += 1
+                inserted += 1
                 minute = int(q['ts'] // 60) * 60
                 self.db.execute('''INSERT INTO bars VALUES (?,?,?,?,?,?,?,?,1)
                     ON CONFLICT(asset,minute) DO UPDATE SET
@@ -191,6 +197,17 @@ class Research:
                     first_ts=MIN(bars.first_ts,excluded.first_ts),last_ts=MAX(bars.last_ts,excluded.last_ts),
                     n=bars.n+1''', (q['asset'], minute, q['price'], q['price'], q['price'],
                                     q['price'], q['ts'], q['ts']))
+            # A promoted price may remove a historical extreme, not merely
+            # add a new high/low. Rebuild only affected bins from unique rows.
+            for asset, minute in promoted_minutes:
+                rows = self.db.execute('''SELECT ts,price FROM quotes WHERE asset=? AND ts>=? AND ts<?
+                    ORDER BY ts''', (asset, minute, minute + 60)).fetchall()
+                prices = [row[1] for row in rows]
+                self.db.execute('''INSERT OR REPLACE INTO bars VALUES (?,?,?,?,?,?,?,?,?)''',
+                    (asset, minute, prices[0], max(prices), min(prices), prices[-1],
+                     rows[0][0], rows[-1][0], len(rows)))
+        # A failed transaction must not inflate the run's committed quote count.
+        self.total_quotes += inserted
 
     def signal(self, asset, now):
         current_minute = int(now // 60) * 60
@@ -343,6 +360,7 @@ class NightSession:
         self.state = 'starting'
         self.schema = {}
         self._last_checkpoint = 0
+        self.clock_monitor = ClockMonitor()
         self.execution_counts = {}
         self._last_execution_check = {}
         self.last_risk = None
@@ -827,6 +845,7 @@ class NightSession:
                     self.research.add(buffer,now);buffer=[];last_flush=mono
                 if now-self._last_checkpoint>=10:
                     self.checkpoint()
+                    self.clock_monitor.poll(self.research.db,now,self.research.event)
                     if shutil.disk_usage(self.research.folder).free<2*1024**3:raise OSError('disk space')
                 self.socket.settimeout(receive_timeout(time.monotonic(),next_action,bool(actions) and self.quotes_enabled))
                 try:data=self.socket.recv()
@@ -965,6 +984,12 @@ def main():
         args.receipt_path = data_folder()/'telegram'/'delivery.sqlite3'
     if args.base_stake is not None and not args.progressive:
         parser.error('An explicit profile base requires --progressive')
+    if args.progressive:
+        from .staking import progression_warning
+        # The minimum accepted payout is the harshest case for break-even.
+        print(progression_warning(args.base_stake or 1,
+                                  args.min_payout/100 if args.min_payout>0 else 0.92),
+              file=sys.stderr,flush=True)
     if args.restart_progression and (not args.progressive or not args.allow_demo_orders):
         parser.error('Explicit progressive demo trading is required for a separate restart decision')
     if not 0<=args.max_trades<=100 or not time.time()<args.deadline<=time.time()+12*3600:

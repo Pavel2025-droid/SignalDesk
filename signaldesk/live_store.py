@@ -34,6 +34,12 @@ class LiveStore:
 
     def add(self, quotes, received_at=None):
         received_at = time.time() if received_at is None else received_at
+        try:
+            valid_receipt = type(received_at) in (int, float) and math.isfinite(received_at)
+        except OverflowError:
+            valid_receipt = False
+        if not valid_receipt:
+            raise ValueError('A finite live receipt timestamp is required')
         rows = []
         for q in quotes:
             if (not isinstance(q, dict) or not isinstance(q.get('asset'), str)

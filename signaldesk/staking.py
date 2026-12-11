@@ -249,6 +249,15 @@ class ProgressionPlan:
             return
         if not _finite_number(profit):
             raise ValueError('A finite numeric confirmed profit is required')
+        try:
+            ledger = self.db.execute('SELECT status,profit FROM demo_orders WHERE request_id=?',
+                                     (request_id,)).fetchone()
+        except sqlite3.DatabaseError as exc:
+            raise ValueError('A closed ledger order is required to settle progression') from exc
+        if ledger is None or ledger[0] != 'CLOSED':
+            raise ValueError('A closed ledger order is required to settle progression')
+        if not _finite_number(ledger[1]) or ledger[1] != profit:
+            raise ValueError('Settlement profit must match the finite closed ledger profit')
         state, _ = bound
         step, blocked, reason = state[2], 0, None
         if profit > 0:
@@ -289,3 +298,45 @@ class ProgressionPlan:
                 (request_id, state[1], state[2]))
             if updated.rowcount != 1:
                 raise ValueError('Order binding changed while cancelling an order')
+
+
+def progression_risk(base_stake=1, payout=0.92, win_rate=None):
+    """Plain arithmetic about a progression cycle; it makes no claim about edge.
+
+    ``payout`` is the net return on a winning stake (0.92 means 92%). Without an
+    explicit ``win_rate`` the break-even rate for that payout is used. A cycle ends
+    on the first win or after the last step, so the progression changes exposure
+    and variance but not the expected result per staked unit.
+    """
+    if type(base_stake) is not int or base_stake not in (1, 10):
+        raise ValueError('Progression base must be 1 or 10')
+    if not _finite_number(payout) or not 0 < payout <= 1:
+        raise ValueError('Payout must be a finite fraction above 0 and at most 1')
+    break_even = 1 / (1 + payout)
+    if win_rate is None:
+        win_rate = break_even
+    elif not _finite_number(win_rate) or not 0 <= win_rate <= 1:
+        raise ValueError('Win rate must be a finite fraction from 0 to 1')
+    stakes = LEGACY_PROGRESSION_STAKES if base_stake == 10 else PROGRESSION_STAKES
+    return dict(
+        stakes=stakes,
+        full_cycle_loss=sum(stakes),
+        break_even_win_rate=break_even,
+        win_rate=float(win_rate),
+        full_cycle_loss_probability=(1 - win_rate) ** len(stakes),
+        expected_result_per_staked_unit=win_rate * payout - (1 - win_rate),
+    )
+
+
+def progression_warning(base_stake=1, payout=0.92):
+    """One-paragraph risk notice printed when a progressive DEMO run starts."""
+    risk = progression_risk(base_stake, payout)
+    steps = '-'.join(str(step) for step in risk['stakes'])
+    return (
+        f"WARNING: progressive staking ({steps}) raises exposure; it does not change the "
+        f"expected result per staked unit. A full losing cycle costs {risk['full_cycle_loss']} "
+        f"units of the DEMO currency. At payout {payout:.0%} break-even needs a win rate of "
+        f"{risk['break_even_win_rate']:.1%}; even at that rate a full losing cycle happens in "
+        f"{risk['full_cycle_loss_probability']:.1%} of cycles. Saved legacy profiles use "
+        f"10x amounts. DEMO only; this is not evidence of an edge."
+    )

@@ -1,5 +1,5 @@
 """Calendar history and bounded HTTP using temporary SQLite and fake transport."""
-from datetime import datetime
+from datetime import datetime, timezone
 import io
 import json
 from pathlib import Path
@@ -45,7 +45,7 @@ class CalendarTests(unittest.TestCase):
         rows=self.events()
         usd=next(row for row in rows if row['currency']=='USD')
         self.assertEqual(usd['scheduled_ts'],self.scheduled)
-        self.assertEqual(datetime.fromtimestamp(usd['scheduled_ts'],cal.timezone.utc).hour,13)
+        self.assertEqual(datetime.fromtimestamp(usd['scheduled_ts'],timezone.utc).hour,13)
         self.assertEqual((usd['forecast'],usd['previous'],usd['actual']),('0.3%','0.2%',None))
         self.assertTrue(usd['seen_before_event'])
         self.assertEqual(next(row for row in rows if row['currency']=='ALL')['impact'],'HOLIDAY')
@@ -156,6 +156,56 @@ class CalendarTests(unittest.TestCase):
         with self.assertRaises(cal.CalendarError):
             self.store.ingest([event(),event(forecast='99%')],self.time)
         self.assertEqual(self.events(),[])
+
+    def test_same_title_currency_day_at_two_times_are_distinct_occurrences(self):
+        early=event(title='ECB President Lagarde Speaks',country='EUR',date='2026-11-26T09:30:00-05:00')
+        late=dict(early,date='2026-11-26T11:30:00-05:00')
+        result=self.store.ingest([early,late],self.time)
+        rows=self.events()
+        self.assertEqual(result['events'],2)
+        self.assertEqual(len({row['event_key'] for row in rows}),2)
+        self.assertEqual(rows[1]['scheduled_ts']-rows[0]['scheduled_ts'],7200)
+        self.assertTrue(all(':at:' in row['event_key'] for row in rows))
+        self.store.ingest([late,early],self.time+60)
+        self.assertEqual([row['event_key'] for row in self.events(self.time+60)],[row['event_key'] for row in rows])
+        self.assertTrue(all(row['first_seen_ts']==self.time for row in self.events(self.time+60)))
+
+    def test_new_occurrence_does_not_inherit_legacy_occurrence_provenance(self):
+        early=event(date='2026-11-26T09:30:00-05:00')
+        late=event(date='2026-11-26T11:30:00-05:00')
+        self.store.ingest([early],self.time)
+        old=self.events()[0]
+        self.store.ingest([late,early],self.time+60)
+        rows=self.events(self.time+60)
+        self.assertEqual(rows[0]['event_key'],old['event_key'])
+        self.assertEqual(rows[0]['first_seen_ts'],self.time)
+        self.assertEqual(rows[0]['revision_first_seen_ts'],self.time)
+        self.assertEqual(rows[1]['first_seen_ts'],self.time+60)
+        self.assertEqual(rows[1]['revision_first_seen_ts'],self.time+60)
+        self.assertEqual(len(self.events(self.time+59)),1)
+
+    def test_timed_occurrence_keeps_identity_after_another_is_withdrawn(self):
+        early=event(date='2026-11-26T09:30:00-05:00')
+        late=event(date='2026-11-26T11:30:00-05:00')
+        self.store.ingest([early,late],self.time)
+        late_key=self.events()[1]['event_key']
+        self.store.ingest([late],self.time+60)
+        self.assertEqual(len(self.events(self.time+60)),1)
+        self.assertEqual(self.events(self.time+60)[0]['event_key'],late_key)
+        self.assertEqual(self.events(self.time+60)[0]['first_seen_ts'],self.time)
+        self.assertEqual(len(self.events(self.time+59)),2)
+
+    def test_ambiguous_time_change_after_multiple_occurrences_gets_new_provenance(self):
+        early=event(date='2026-11-26T09:30:00-05:00')
+        late=event(date='2026-11-26T11:30:00-05:00')
+        self.store.ingest([early,late],self.time)
+        old_keys={row['event_key'] for row in self.events()}
+        self.store.ingest([event(date='2026-11-26T12:30:00-05:00')],self.time+60)
+        rows=self.events(self.time+60)
+        self.assertEqual(len(rows),1)
+        self.assertNotIn(rows[0]['event_key'],old_keys)
+        self.assertEqual(rows[0]['first_seen_ts'],self.time+60)
+        self.assertEqual(rows[0]['revision_first_seen_ts'],self.time+60)
 
     def test_health_becomes_stale_without_successful_checks(self):
         self.store.ingest([event()],self.time)

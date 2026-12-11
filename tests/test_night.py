@@ -166,6 +166,45 @@ class NightResearchTests(unittest.TestCase):
         self.r.add(quotes,1001);self.r.add(quotes,1002)
         self.assertEqual(self.r.db.execute('SELECT o,h,l,c,n FROM bars').fetchone(),(1.1,1.4,1.1,1.2,3))
 
+    def test_stream_promotes_history_with_actual_receipt_and_rebuilds_bar(self):
+        def q(ts, price, kind):
+            return dict(asset='EURUSD',ts=ts,raw_ts=ts+7200,price=price,kind=kind)
+        self.r.add([q(1000.1,50,'history'),q(1000.5,2,'history'),q(1000.9,1,'history')],1001)
+        self.r.add([q(1000.1,1.5,'stream'),q(1000.5,2.5,'stream')],1002)
+        self.assertEqual(self.r.db.execute('SELECT ts,price,kind,received,raw_ts FROM quotes ORDER BY ts').fetchall(),
+            [(1000.1,1.5,'stream',1002,8200.1),(1000.5,2.5,'stream',1002,8200.5),
+             (1000.9,1,'history',1001,8200.9)])
+        self.assertEqual(self.r.db.execute('SELECT o,h,l,c,n FROM bars').fetchone(),(1.5,2.5,1,1,3))
+        self.assertEqual(self.r.total_quotes,3)
+        self.r.add([q(1000.1,99,'history'),q(1000.1,88,'stream')],1003)
+        self.assertEqual(self.r.db.execute('SELECT price,received FROM quotes WHERE ts=1000.1').fetchone(),(1.5,1002))
+        self.assertEqual(self.r.db.execute('SELECT o,h,l,c,n FROM bars').fetchone(),(1.5,2.5,1,1,3))
+
+    def test_promoted_stream_can_settle_but_history_receipt_cannot_backdate_it(self):
+        q=dict(asset='EURUSD',ts=1061,raw_ts=8261,price=101,kind='history')
+        self.r.db.execute('''INSERT INTO predictions(asset,model,created,due,entry_ts,entry,direction)
+            VALUES ('EURUSD','sma3_10_frozen',1000,1060,1000,100,'call')''')
+        self.r.db.commit()
+        self.r.add([q],1061)
+        self.r.evaluate(1062)
+        self.assertEqual(self.r.db.execute('SELECT status FROM predictions').fetchone(),('PENDING',))
+        self.r.add([dict(q,kind='stream')],1063)
+        self.r.evaluate(1062)
+        self.assertEqual(self.r.db.execute('SELECT status FROM predictions').fetchone(),('PENDING',))
+        self.r.evaluate(1063)
+        self.assertEqual(self.r.db.execute('SELECT status,outcome FROM predictions').fetchone(),('CLOSED','WIN'))
+
+    def test_failed_quote_transaction_preserves_run_counter_and_history(self):
+        self.r.db.execute("CREATE TRIGGER reject_bad BEFORE INSERT ON quotes WHEN NEW.asset='BAD' "
+                          "BEGIN SELECT RAISE(ABORT,'test rejection'); END")
+        self.r.db.commit()
+        first=dict(asset='EURUSD',ts=1000,raw_ts=8200,price=1,kind='stream')
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.r.add([first,dict(first,asset='BAD')],1001)
+        self.assertEqual(self.r.total_quotes,0)
+        self.assertEqual(self.r.db.execute('SELECT COUNT(*) FROM quotes').fetchone(),(0,))
+        self.assertEqual(self.r.db.execute('SELECT COUNT(*) FROM bars').fetchone(),(0,))
+
     def test_prediction_is_created_before_outcome_and_no_future_candles(self):
         qs=[{'asset':'EURUSD_otc','ts':t,'raw_ts':t+7200,'price':1+t/10000,'kind':'stream'}
             for t in range(600,1261,60)]

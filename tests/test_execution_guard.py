@@ -118,5 +118,40 @@ class ExecutionGuardTests(unittest.TestCase):
         self.assertEqual(result['latched_reason'],'INVALID_CLOSED_LEDGER')
         self.assertEqual(result['risk_scope'],'current_analysis_ledger')
 
+    def test_invalid_closed_amount_or_chronology_cannot_fund_new_orders(self):
+        cases=[(None,self.now,self.now-60),(0,self.now,self.now-60),
+               (-1,self.now,self.now-60),(1,self.now,self.now+1),
+               (1,self.now+1,self.now-60)]
+        for amount,closed,created in cases:
+            with self.subTest(amount=amount,closed=closed,created=created):
+                with self.db:
+                    self.db.execute('DELETE FROM demo_orders')
+                    self.db.execute('DELETE FROM execution_guard_state')
+                    self.db.execute("INSERT INTO demo_orders VALUES(1,'CLOSED',?,20,?,?)",
+                                    (amount,closed,created))
+                result=self.guard.assess(1,self.now,50000)
+                self.assertFalse(result['allowed'])
+                self.assertEqual(result['latched_reason'],'INVALID_CLOSED_LEDGER')
+
+    def test_unrecognized_order_status_is_not_silently_ignored(self):
+        for status in (None,'','closed','UNRECOGNIZED'):
+            with self.subTest(status=status):
+                with self.db:
+                    self.db.execute('DELETE FROM demo_orders')
+                    self.db.execute('DELETE FROM execution_guard_state')
+                    self.db.execute('INSERT INTO demo_orders VALUES(1,?,1,NULL,NULL,?)',
+                                    (status,self.now))
+                result=self.guard.assess(1,self.now,50000)
+                self.assertFalse(result['allowed'])
+                self.assertIn('INVALID_CLOSED_LEDGER',result['reasons'])
+
+    def test_invalid_persisted_state_shape_has_a_clear_error(self):
+        for payload in ('[]','null','{"peak_closed_pnl":0,"latched_reason":false}'):
+            with self.subTest(payload=payload):
+                with self.db:
+                    self.db.execute('INSERT OR REPLACE INTO execution_guard_state VALUES (1,?)',(payload,))
+                with self.assertRaisesRegex(ValueError,'Invalid persisted DEMO risk state'):
+                    self.guard.assess(1,self.now,50000)
+
 
 if __name__=='__main__':unittest.main()

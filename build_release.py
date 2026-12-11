@@ -8,10 +8,13 @@ import json
 from pathlib import Path
 import zipfile
 
+from signaldesk import __version__
+
 
 ROOT_FILES = (
     'INSTALL.cmd', 'install.ps1', 'START_WINDOWS.bat', 'run.py', 'requirements.txt',
-    'README.md', 'README_2_3_ORIGINAL.md', 'RECHECK_2_3.md',
+    'README.md', 'CHANGELOG.md',
+    'docs/archive/README_2_3_ORIGINAL.md', 'docs/archive/RECHECK_2_3.md',
     'ERROR_CODES.md', 'TEST_RESULTS.md', 'build_release.py',
     'SETUP_TELEGRAM.cmd', 'START_TELEGRAM.cmd', 'STOP_TELEGRAM.cmd', 'TELEGRAM_RU.md',
     'NEWS_CALENDAR_RU.md',
@@ -61,7 +64,7 @@ def build_release(root: Path, output: Path) -> Path:
     )
     payloads['MANIFEST.sha256'] = manifest.encode('ascii')
     payloads['BUILD_INFO.json'] = json.dumps({
-        'version': '2.6.1-pc-trade-statistics',
+        'version': __version__,
         'source_manifest_sha256': hashlib.sha256(manifest.encode('ascii')).hexdigest(),
         'built_at_utc': datetime.now(timezone.utc).isoformat(),
         'platform': 'Windows 10/11; Python 3.11+ with Tkinter',
@@ -80,7 +83,8 @@ def build_release(root: Path, output: Path) -> Path:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', type=Path, default=Path('release/SignalDesk_PC_Windows_2_6_1.zip'))
+    parser.add_argument('--output', type=Path,
+                        default=Path('release') / ('SignalDesk_PC_Windows_' + __version__.replace('.', '_') + '.zip'))
     args = parser.parse_args()
     result = build_release(Path(__file__).parent, args.output)
     print(result)

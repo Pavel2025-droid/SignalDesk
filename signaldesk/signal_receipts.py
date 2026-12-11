@@ -21,7 +21,24 @@ def source_key(path):
 
 
 def _number(value):
-    return type(value) in (int,float) and math.isfinite(value)
+    try:
+        return type(value) in (int,float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _positive_id(value):
+    return type(value) is int and 0<value<=2**63-1
+
+
+def _delivery_ids(encoded):
+    try:
+        ids=json.loads(encoded)
+    except (TypeError,ValueError) as exc:
+        raise ValueError('Delivery forecast IDs must be a JSON array of positive integers') from exc
+    if not isinstance(ids,list) or any(not _positive_id(value) for value in ids):
+        raise ValueError('Delivery forecast IDs must be a JSON array of positive integers')
+    return ids
 
 
 def decision_approved(decision, *, created, asset, direction, payout, at):
@@ -34,7 +51,7 @@ def decision_approved(decision, *, created, asset, direction, payout, at):
         return bool(decision['eligible'] is True and decision['rule_version']==RULE_VERSION
             and quality['eligible'] is True and validation['eligible'] is True
             and all(_number(v) for v in (created,checked,at,payout,validation['evaluated_at']))
-            and created<=checked<=at and at-created<=5 and 0<=checked-validation['evaluated_at']<=60
+            and 0<=created<=checked<=at and at-created<=5 and 0<=checked-validation['evaluated_at']<=60
             and features['version']==VERSION and features['source']=='stream_only'
             and features['decision_as_of']==created and features['freshness_as_of']==checked
             and scenario['requested_direction']==direction and scenario['expiry_ts']==created+60
@@ -45,8 +62,12 @@ def decision_approved(decision, *, created, asset, direction, payout, at):
             and abs(validation['payout']-payout/100)<=0.000000001
             and type(validation['n']) is int and validation['n']>=100
             and _number(validation['wilson_lower']) and _number(validation['break_even'])
+            and 0<=validation['wilson_lower']<=1 and 0<payout<=100
+            and abs(validation['break_even']-1/(1+payout/100))<=0.000000001
             and validation['wilson_lower']>validation['break_even']
-            and _number(validation['lower_expected_return']) and validation['lower_expected_return']>0)
+            and _number(validation['lower_expected_return']) and validation['lower_expected_return']>0
+            and abs(validation['lower_expected_return']-
+                    ((1+payout/100)*validation['wilson_lower']-1))<=0.000000001)
     except (KeyError,TypeError,AttributeError):
         return False
 
@@ -102,11 +123,20 @@ class DecisionGate:
             quality = (self.assessor or assess_market)(db,signal.asset,signal.direction,
                 signal.created,signal.entry_ts,now=now)
             validation = self.validate_asset(db,signal.asset,now,payout,source_key(path))
+            if not isinstance(quality,dict) or not isinstance(validation,dict):
+                raise ValueError('Quality and validation decisions must be objects')
+            # Invalid diagnostics must fail closed with a durable rejection,
+            # including results that already say eligible=False.
+            json.dumps([quality,validation],allow_nan=False)
             if quality.get('eligible') is not True:
-                reasons.extend(quality.get('reason_codes') or ['QUALITY_REJECTED'])
+                codes=quality.get('reason_codes')
+                reasons.extend(codes if isinstance(codes,list) and codes and
+                    all(isinstance(code,str) for code in codes) else ['QUALITY_REJECTED'])
             if validation.get('eligible') is not True:
-                reasons.extend(validation.get('reason_codes') or ['MODEL_NOT_VALIDATED'])
-        except (sqlite3.Error,ValueError,TypeError,KeyError,OverflowError):
+                codes=validation.get('reason_codes')
+                reasons.extend(codes if isinstance(codes,list) and codes and
+                    all(isinstance(code,str) for code in codes) else ['MODEL_NOT_VALIDATED'])
+        except (sqlite3.Error,ValueError,TypeError,KeyError,OverflowError,AttributeError):
             reasons.append('DECISION_DATA_UNAVAILABLE')
             quality = {'eligible':False,'reason_codes':['QUALITY_UNAVAILABLE']}
             validation = {'eligible':False,'reason_codes':['VALIDATION_UNAVAILABLE']}
@@ -124,23 +154,27 @@ class DecisionGate:
 
 def publish_receipts(state_db, source_db, path, signals, decisions, *, batch, message_id, sent_at, metrics):
     """Publish only forecasts covered by the same successful delivery record."""
+    if (not _positive_id(message_id) or not isinstance(batch,str) or not 0<len(batch)<=200
+            or not _number(sent_at) or sent_at<0):
+        raise ValueError('A valid positive Telegram acknowledgment is required')
     key = source_key(path)
     delivery = state_db.execute('SELECT source,ids,status,message_id FROM deliveries WHERE batch=?', (batch,)).fetchone()
-    if not delivery or delivery[0]!=key or delivery[2]!='SENT' or delivery[3]!=message_id:
+    if (not delivery or delivery[0]!=key or delivery[2]!='SENT'
+            or not _positive_id(delivery[3]) or delivery[3]!=message_id):
         raise ValueError('A matching positive Telegram acknowledgment is required')
-    ids = json.loads(delivery[1])
+    ids = _delivery_ids(delivery[1])
     rows = []
     for signal in signals:
         decision = decisions.get(signal.id,{})
         payout = metrics[signal.asset]['current_payout']
-        if (signal.id not in ids or not decision_approved(decision,created=signal.created,
+        if (not _positive_id(signal.id) or signal.id not in ids or not decision_approved(decision,created=signal.created,
                 asset=signal.asset,direction=signal.direction,payout=payout,at=sent_at)
                 or not _number(sent_at) or not 0<=sent_at-signal.created<=5
                 or not _number(payout) or not 0<=payout<=100):
             continue
-        row = source_db.execute('''SELECT model,model_version,asset,direction,created,due,entry_ts
+        row = source_db.execute('''SELECT model,model_version,asset,direction,created,due,entry_ts,entry
             FROM predictions WHERE id=?''',(signal.id,)).fetchone()
-        if row != (MODEL,RULE_VERSION,signal.asset,signal.direction,signal.created,signal.due,signal.entry_ts):
+        if row != (MODEL,RULE_VERSION,signal.asset,signal.direction,signal.created,signal.due,signal.entry_ts,signal.entry):
             continue
         rows.append((key,signal.id,signal.asset,signal.direction,MODEL,RULE_VERSION,
             signal.created,signal.due,signal.entry_ts,payout,batch,message_id,sent_at,
@@ -176,9 +210,11 @@ class ReceiptReader:
                 item = dict(zip(fields,row[:13]))
                 try:
                     item['decision'] = json.loads(row[13])
-                    ids = json.loads(row[14])
+                    ids = _delivery_ids(row[14])
                     decision = item['decision']
-                    if (item['prediction_id'] not in ids or item['model']!=MODEL
+                    if (not _positive_id(item['prediction_id']) or not _positive_id(item['telegram_message_id'])
+                            or not isinstance(item['delivery_batch'],str) or not 0<len(item['delivery_batch'])<=200
+                            or item['prediction_id'] not in ids or item['model']!=MODEL
                             or item['model_version']!=RULE_VERSION or item['direction'] not in ('call','put')
                             or any(not _number(item[k]) for k in ('created','due','entry_ts','payout','sent_at'))
                             or not item['created']<=item['sent_at']<=now

@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "signaldesk"
+dynamic = ["version"]
+description = "Signal Desk: DEMO quote viewer and research tool for Windows"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["websocket-client==1.9.2"]
+
+[tool.setuptools]
+packages = ["signaldesk"]
+
+[tool.setuptools.dynamic]
+version = { attr = "signaldesk.__version__" }
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+# The code base uses a dense style, so only syntax errors and pyflakes checks run.
+select = ["E9", "F"]

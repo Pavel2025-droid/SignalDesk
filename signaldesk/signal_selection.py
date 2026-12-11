@@ -14,6 +14,8 @@ import math
 import re
 import sqlite3
 
+from .multiple_testing import break_even, wilson_lower_adjusted
+
 
 MODEL = 'sma3_10_frozen'
 SLOTS = 3
@@ -141,6 +143,13 @@ def rank_candidates(source_db, now, *, min_payout=92.0, min_samples=30,
         result.append(dict(asset=asset, payout=payout, wins=wins, n=n, ties=ties,
                            hit_rate=wins/n, wilson_lower=lower,
                            score=lower*(1+payout/100)-1, model=MODEL))
+    # Choosing the best of many assets inflates the apparent edge. The ranking is
+    # unchanged; these fields show whether the winner survives the correction.
+    tests = len(result)
+    for row in result:
+        row['candidates_tested'] = tests
+        row['wilson_lower_adj'] = wilson_lower_adjusted(row['wins'], row['n'], tests)
+        row['clears_break_even_adj'] = row['wilson_lower_adj'] > break_even(row['payout'])
     return sorted(result, key=lambda row: (-row['score'], -row['payout'], -row['hit_rate'],
                                             -row['n'], row['asset']))
 

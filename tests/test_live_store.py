@@ -1,5 +1,6 @@
 import sqlite3
 import unittest
+from unittest.mock import patch
 from signaldesk import core
 from signaldesk.live_store import LiveStore, LIVE_PREFIX, SOURCE, feed_is_fresh
 
@@ -38,6 +39,16 @@ class LiveStoreTests(unittest.TestCase):
             self.store.add([self.q(1000,1),self.q(1000.1,float('nan'))],1001)
         self.assertEqual(self.store.assets(),[])
         with self.assertRaises(ValueError): self.store.add([self.q(2000,1)],1000)
+
+    def test_receipt_time_must_be_finite_and_none_uses_the_local_clock(self):
+        for received in (float('inf'),float('-inf'),float('nan'),True,'1001',10**1000):
+            with self.subTest(received=received),self.assertRaises(ValueError):
+                self.store.add([self.q(1000,1.1)],received)
+            self.assertEqual(self.db.execute('SELECT COUNT(*) FROM live_quotes').fetchone(),(0,))
+            self.assertEqual(self.store.assets(),[])
+        with patch('signaldesk.live_store.time.time',return_value=1001):
+            self.store.add([self.q(1000,1.1)],None)
+        self.assertEqual(self.db.execute('SELECT received_at FROM live_quotes').fetchone(),(1001,))
 
     def test_history_or_disconnect_cannot_look_fresh(self):
         for state in ('waiting','stopped','reconnecting','auth_required'):

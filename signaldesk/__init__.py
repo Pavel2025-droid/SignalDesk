@@ -1,1 +1,1 @@
-__version__ = '2.4.2-pc-openai'
+__version__ = '2.8.1'

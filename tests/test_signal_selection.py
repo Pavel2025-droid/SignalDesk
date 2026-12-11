@@ -397,6 +397,17 @@ class SelectionTests(unittest.TestCase):
         self.assertAlmostEqual(lower, 0.3315412564)
         self.assertNotIn('probability', ranked[0])
 
+    def test_multiple_testing_fields_do_not_change_the_ranking(self):
+        for asset in ('EURUSD', 'GBPUSD', 'USDJPY'):
+            self.asset(asset, wins=24, payout=92)
+        ranked = rank_candidates(self.source, self.now)
+        self.assertEqual({row['candidates_tested'] for row in ranked}, {3})
+        for row in ranked:
+            self.assertLess(row['wilson_lower_adj'], row['wilson_lower'])
+            self.assertIs(row['clears_break_even_adj'],
+                          row['wilson_lower_adj'] > 1 / 1.92)
+        self.assertEqual([row['asset'] for row in ranked], ['EURUSD', 'GBPUSD', 'USDJPY'])
+
     def test_live_quote_admission_excludes_stale_history_future_and_previous_session(self):
         self.source.execute('CREATE TABLE quotes(asset TEXT,ts REAL,received REAL,kind TEXT,PRIMARY KEY(asset,ts))')
         self.populate(6)

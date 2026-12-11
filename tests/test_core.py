@@ -38,7 +38,7 @@ class CoreTests(unittest.TestCase):
         self.assertAlmostEqual(core.trade_stats(self.db)['pnl'],2.76)
     def test_no_late_settlement(self):
         self.feed()
-        p=core.predict(self.db,'TEST');pid=core.record_prediction(self.db,'TEST',p)
+        p=core.predict(self.db,'TEST');core.record_prediction(self.db,'TEST',p)
         self.db.execute('INSERT INTO ticks VALUES (?,?,?,?)',('TEST',p['ts']+100,102,'csv'));self.db.commit()
         self.assertEqual(core.settle(self.db,'TEST'),0)
     def test_no_duplicate_paper(self):
@@ -71,7 +71,7 @@ class IntegrityTests(unittest.TestCase):
             self.db.execute('INSERT INTO ticks VALUES (?,?,?,?)',('X',1000+i*5,100+i*.1,'csv'))
         self.db.commit()
         candidate=core.predict(self.db,'X')
-        pid=core.record_prediction(self.db,'X',candidate)
+        core.record_prediction(self.db,'X',candidate)
         self.db.execute('INSERT INTO ticks VALUES (?,?,?,?)',('X',candidate['ts']+60,999,'kraken'))
         self.db.commit()
         self.assertEqual(core.settle(self.db,'X'),0)

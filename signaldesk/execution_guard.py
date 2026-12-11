@@ -14,7 +14,10 @@ EPSILON = 1e-9
 
 
 def _number(value):
-    return float(value) if type(value) in (int, float) and math.isfinite(value) else None
+    try:
+        return float(value) if type(value) in (int, float) and math.isfinite(value) else None
+    except OverflowError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -48,9 +51,13 @@ class ExecutionGuard:
                         observed_balance=None, observed_balance_at=None)
         try:
             state = json.loads(row[0])
-            if (_number(state.get('peak_closed_pnl')) is None or
+            if (not isinstance(state,dict) or _number(state.get('peak_closed_pnl')) is None or
                     state['peak_closed_pnl'] < 0 or
-                    state.get('reset_at') is not None and _number(state['reset_at']) is None):
+                    state.get('latched_reason') is not None and
+                    (not isinstance(state['latched_reason'],str) or not state['latched_reason']) or
+                    any(state.get(key) is not None and
+                        (_number(state[key]) is None or state[key]<0)
+                        for key in ('reset_at','latched_at','observed_balance','observed_balance_at'))):
                 raise ValueError()
             return state
         except (ValueError, TypeError, KeyError):
@@ -86,6 +93,9 @@ class ExecutionGuard:
             first_closed = last_closed = None
             ledger_valid = True
             for status, amount, profit, closed, created in rows:
+                if status not in ('INTENT','OPEN','UNKNOWN','CLOSED','REJECTED'):
+                    ledger_valid = False
+                    continue
                 if status in ('INTENT','OPEN','UNKNOWN'):
                     if _number(amount) is None or amount <= 0:
                         ledger_valid = False
@@ -93,10 +103,12 @@ class ExecutionGuard:
                         pending += amount
                 if status != 'CLOSED':
                     continue
-                if _number(profit) is None or _number(closed) is None:
+                if (_number(amount) is None or amount<=0 or _number(profit) is None or
+                        _number(closed) is None or _number(created) is None or
+                        not 0<=created<=closed<=now):
                     ledger_valid = False
                     continue
-                if closed > now or state.get('reset_at') is not None and closed <= state['reset_at']:
+                if state.get('reset_at') is not None and closed <= state['reset_at']:
                     continue
                 total += profit
                 prefix_peak = max(prefix_peak,total)

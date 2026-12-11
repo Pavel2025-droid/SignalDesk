@@ -5,7 +5,8 @@ it does not supply actual releases. No trading database is opened or modified.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from . import __version__
+from datetime import datetime
 from email.utils import parsedate_to_datetime
 import hashlib
 import json
@@ -64,7 +65,8 @@ def _normalize(row):
         scheduled = _time(date.timestamp())
     except (ValueError, OverflowError, OSError):
         raise CalendarError('CALENDAR_DATE_INVALID') from None
-    # A time correction on the same publisher-local date keeps one event.
+    # Keep the original day identity for existing records. Ingest disambiguates
+    # multiple same-title occurrences by exact time; the export has no event ID.
     identity = json.dumps([currency, title.casefold(), date.date().isoformat()], ensure_ascii=False)
     key = SOURCE + ':' + hashlib.sha256(identity.encode('utf-8')).hexdigest()
     return dict(event_key=key, currency=currency, title=title, impact=impact,
@@ -127,17 +129,47 @@ class CalendarStore:
         self.db.execute('INSERT INTO calendar_sync_history(observed_at,status,event_count) VALUES (?,?,?)',
                         (now, status, count))
 
+    def _snapshot_events(self, rows, now):
+        groups = {}
+        for row in rows:
+            event = _normalize(row)
+            timed = groups.setdefault(event['event_key'], {})
+            previous = timed.get(event['scheduled_ts'])
+            if previous is not None and previous != event:
+                # The same occurrence has contradictory values. There is no
+                # publisher ID or revision order with which to choose a winner.
+                raise CalendarError('CALENDAR_DUPLICATE_CONFLICT')
+            timed[event['scheduled_ts']] = event
+        normalized = {}
+        for base, occurrences in groups.items():
+            previous = self.db.execute('''SELECT o.event_key,o.scheduled_ts FROM calendar_observations o
+                WHERE (o.event_key=? OR o.event_key GLOB ?) AND o.observed_at<=?
+                AND o.id=(SELECT p.id FROM calendar_observations p WHERE p.event_key=o.event_key
+                    AND p.observed_at<=? ORDER BY p.observed_at DESC,p.id DESC LIMIT 1)''',
+                (base,base+':at:*',now,now)).fetchall()
+            existing = {record['event_key']:record['scheduled_ts'] for record in previous}
+            for event in occurrences.values():
+                stamp = event['scheduled_ts']
+                timed_key = base+':at:'+hashlib.sha256(json.dumps(stamp).encode('ascii')).hexdigest()
+                if existing.get(base) == stamp:
+                    key = base  # Preserve an already observed legacy occurrence.
+                elif existing.get(timed_key) == stamp:
+                    key = timed_key  # Stable even if another occurrence disappears.
+                elif len(occurrences)==1 and not (set(existing)-{base}):
+                    key = base  # Preserve the existing single-occurrence revision API.
+                else:
+                    # Several occurrences cannot share the day-only identity.
+                    # A newly distinguished occurrence is first seen NOW; it
+                    # never inherits the earlier occurrence's first_seen_ts.
+                    key = timed_key
+                normalized[key] = dict(event,event_key=key)
+        return normalized
+
     def ingest(self, rows, received_at, source_updated=None):
         now = _time(received_at)
         if not isinstance(rows, list) or not rows or len(rows) > MAX_EVENTS:
             raise CalendarError('CALENDAR_EVENT_COUNT_INVALID')
-        normalized = {}
-        for row in rows:
-            event = _normalize(row)
-            previous = normalized.get(event['event_key'])
-            if previous is not None and previous != event:
-                raise CalendarError('CALENDAR_DUPLICATE_CONFLICT')
-            normalized[event['event_key']] = event
+        normalized = self._snapshot_events(rows,now)
         updated = str(source_updated)[:120] if source_updated is not None else None
         added = revisions = 0
         with self.db:
@@ -250,7 +282,7 @@ class CalendarSync:
         except Exception:
             store.db.rollback()
             raise
-        headers = {'User-Agent':'SignalDesk/2.6 personal-calendar-client','Accept':'application/json'}
+        headers = {'User-Agent':f'SignalDesk/{__version__} personal-calendar-client','Accept':'application/json'}
         for key, name in (('etag','If-None-Match'),('last_modified','If-Modified-Since')):
             value = _header(store._get(key))
             if value:

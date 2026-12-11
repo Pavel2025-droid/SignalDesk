@@ -1,6 +1,5 @@
 """Order-only snapshots from temporary ledgers; no broker, quotes or GUI."""
 import csv
-import hashlib
 import json
 from pathlib import Path
 import sqlite3

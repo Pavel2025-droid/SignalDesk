@@ -1,5 +1,4 @@
 """Real quality, validation and receipt modules with synthetic quotes only."""
-from contextlib import closing
 from pathlib import Path
 import sqlite3
 import tempfile

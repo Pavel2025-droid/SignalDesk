@@ -6,12 +6,11 @@ registration, plus independent stream-only proof of formation and settlement.
 """
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left
 from collections import Counter, defaultdict
 import hashlib
 import json
 import math
-import sqlite3
 
 
 MODEL = 'sma3_10_frozen'

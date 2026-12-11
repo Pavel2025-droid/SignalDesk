@@ -301,5 +301,69 @@ class ContinuousAnalysisTests(unittest.TestCase):
                 clock=lambda:self.clock[0],adopt_current=True,inspector=inspector)
         inspector.assert_not_called();starter.assert_not_called()
 
+    def test_absent_recorded_pid_is_renewed_instead_of_blocking_adoption_forever(self):
+        self.source_exists();self.supervisor.tick()
+        identities=self.identities()
+        quote_pid=self.supervisor.children['quotes']['process'].pid
+        original={state['process'].pid:state['process'] for state in self.supervisor.children.values()}
+
+        def inspect(pid):
+            if pid==quote_pid:
+                raise ProcessLookupError('recorded child has exited')
+            return identities[pid]
+
+        starter=Mock(return_value=Child(999))
+        with patch('signaldesk.continuous_analysis.windows_argv',side_effect=json.loads):
+            replacement=continuous.Supervisor(self.har,self.folder,self.root,popen=starter,
+                clock=lambda:self.clock[0],adopt_current=True,inspector=inspect,
+                adopter=lambda pid,created:original[pid])
+        try:
+            report=replacement.tick()
+            self.assertEqual(report['services']['quotes']['state'],'starting')
+            self.assertEqual(report['services']['quotes']['pid'],999)
+            self.assertEqual(starter.call_count,1)
+            self.assertEqual(report['services']['telegram']['state'],'running')
+            self.assertEqual(report['services']['calendar']['state'],'running')
+        finally:
+            for state in replacement.children.values():
+                state['stdout'].close();state['stderr'].close()
+
+    def test_invalid_adoption_preserves_active_pointer_and_stop_requests(self):
+        (self.root/'continuous_status.json').write_bytes(b'\0'*803)
+        active=self.root/'active_analysis_session.json'
+        active.write_text('{"existing": true}',encoding='utf-8')
+        stop=self.root/'continuous.stop.request';stop.write_text('stop\n',encoding='ascii')
+        lock=Mock();lock.acquire.return_value=True
+        with patch('signaldesk.continuous_analysis.data_folder',return_value=self.root), \
+             patch('signaldesk.continuous_analysis.InstanceLock',return_value=lock), \
+             patch('signaldesk.continuous_analysis.subprocess.Popen') as starter, \
+             self.assertRaisesRegex(ValueError,'No matching continuous analysis state'):
+            continuous.main(['--har',str(self.har),'--folder',str(self.folder),'--adopt-current'])
+        self.assertEqual(json.loads(active.read_text()),{'existing':True})
+        self.assertEqual(stop.read_text(),'stop\n')
+        starter.assert_not_called();lock.close.assert_called_once()
+
+    def test_normal_start_recovers_corrupted_status_without_reading_or_adopting_it(self):
+        (self.root/'continuous_status.json').write_bytes(b'\0'*803)
+        self.assertEqual(self.supervisor.tick()['services']['quotes']['state'],'starting')
+        recovered=json.loads((self.root/'continuous_status.json').read_text(encoding='utf-8'))
+        self.assertEqual(recovered['mode'],'CONTINUOUS_ANALYSIS_ONLY')
+        self.assertIs(recovered['trading_enabled'],False)
+        self.assertEqual(len(self.calls),1)
+
+    def test_malformed_adoption_structure_is_rejected_without_inspecting_processes(self):
+        self.supervisor.tick()
+        path=self.root/'continuous_status.json'
+        good=json.loads(path.read_text(encoding='utf-8'))
+        malformed=[[],dict(good,services=[]),dict(good,services={'quotes':[]})]
+        inspector,starter=Mock(),Mock()
+        for saved in malformed:
+            with self.subTest(saved=saved):
+                path.write_text(json.dumps(saved),encoding='utf-8')
+                with self.assertRaisesRegex(ValueError,'No matching continuous analysis state'):
+                    continuous.Supervisor(self.har,self.folder,self.root,popen=starter,
+                        clock=lambda:self.clock[0],adopt_current=True,inspector=inspector)
+        inspector.assert_not_called();starter.assert_not_called()
+
 
 if __name__=='__main__':unittest.main()

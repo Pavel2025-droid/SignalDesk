@@ -13,7 +13,7 @@ class ProgressionPlanTests(unittest.TestCase):
         self.path = Path(self.tmp.name) / 'staking.sqlite3'
         self.db = sqlite3.connect(self.path)
         self.addCleanup(self.db.close)
-        self.db.execute('CREATE TABLE demo_orders(request_id INTEGER PRIMARY KEY,status TEXT)')
+        self.db.execute('CREATE TABLE demo_orders(request_id INTEGER PRIMARY KEY,status TEXT,profit REAL)')
         self.db.commit()
         self.request_id = 0
 
@@ -22,13 +22,13 @@ class ProgressionPlanTests(unittest.TestCase):
         rid = self.request_id
         amount = plan.next_stake(20) if amount is None else amount
         with self.db:
-            self.db.execute("INSERT INTO demo_orders VALUES (?,'INTENT')", (rid,))
+            self.db.execute("INSERT INTO demo_orders(request_id,status) VALUES (?,'INTENT')", (rid,))
             plan.register_order(rid, amount)
         return rid
 
     def settle(self, plan, rid, profit):
         with self.db:
-            self.db.execute("UPDATE demo_orders SET status='CLOSED' WHERE request_id=?", (rid,))
+            self.db.execute("UPDATE demo_orders SET status='CLOSED',profit=? WHERE request_id=?", (profit,rid))
             plan.settle_order(rid, profit)
 
     def lose(self, plan):
@@ -96,7 +96,7 @@ class ProgressionPlanTests(unittest.TestCase):
         for status in ('INTENT', 'OPEN', 'UNKNOWN'):
             with self.subTest(status=status):
                 with self.db:
-                    self.db.execute('INSERT OR REPLACE INTO demo_orders VALUES (99,?)', (status,))
+                    self.db.execute('INSERT OR REPLACE INTO demo_orders(request_id,status) VALUES (99,?)', (status,))
                 ledger = self.db.execute('SELECT * FROM demo_orders').fetchall()
                 with self.assertRaises(ValueError):
                     ProgressionPlan(self.db, enabled=True, base_stake=1)
@@ -148,7 +148,7 @@ class ProgressionPlanTests(unittest.TestCase):
                 applied INTEGER NOT NULL CHECK(applied IN (0,1)));
             INSERT INTO staking_state VALUES (1,7,2,0,NULL);
             INSERT INTO staking_orders VALUES (91,7,2,0);
-            INSERT INTO demo_orders VALUES (91,'OPEN');
+            INSERT INTO demo_orders(request_id,status) VALUES (91,'OPEN');
         """)
         columns = {row[1] for row in self.db.execute('PRAGMA table_info(staking_state)')}
         self.assertNotIn('base_stake', columns)
@@ -216,7 +216,7 @@ class ProgressionPlanTests(unittest.TestCase):
         for status in ('INTENT', 'OPEN', 'UNKNOWN'):
             with self.subTest(status=status):
                 with self.db:
-                    self.db.execute('INSERT OR REPLACE INTO demo_orders VALUES (99,?)', (status,))
+                    self.db.execute('INSERT OR REPLACE INTO demo_orders(request_id,status) VALUES (99,?)', (status,))
                 ledger = self.db.execute('SELECT * FROM demo_orders').fetchall()
                 with self.assertRaises(ValueError):
                     ProgressionPlan(self.db)
@@ -305,13 +305,13 @@ class ProgressionPlanTests(unittest.TestCase):
         plan = ProgressionPlan(self.db, enabled=True, base_stake=10)
         with self.assertRaises(ValueError):
             with self.db:
-                self.db.execute("INSERT INTO demo_orders VALUES (99,'INTENT')")
+                self.db.execute("INSERT INTO demo_orders(request_id,status) VALUES (99,'INTENT')")
                 plan.register_order(99, 30)
         self.assertEqual(plan.next_stake(20), 10)
         self.register(plan)
         with self.assertRaises(ValueError):
             with self.db:
-                self.db.execute("INSERT INTO demo_orders VALUES (100,'INTENT')")
+                self.db.execute("INSERT INTO demo_orders(request_id,status) VALUES (100,'INTENT')")
                 plan.register_order(100, 10)
         self.assertEqual(plan.next_stake(20), 10)
 
@@ -327,6 +327,36 @@ class ProgressionPlanTests(unittest.TestCase):
                 self.assertEqual(plan.next_stake(20), 10)
         self.settle(plan, rid, -10)
         self.assertEqual(plan.next_stake(20), 30)
+
+    def test_finite_profit_without_closed_ledger_cannot_advance_progression(self):
+        plan = ProgressionPlan(self.db, enabled=True, base_stake=1)
+        rid = self.register(plan)
+        for status in ('INTENT','OPEN','UNKNOWN','REJECTED'):
+            with self.subTest(status=status):
+                with self.db:
+                    self.db.execute('UPDATE demo_orders SET status=? WHERE request_id=?',(status,rid))
+                before = plan.status()
+                with self.assertRaisesRegex(ValueError,'closed ledger order'):
+                    plan.settle_order(rid,-1)
+                self.assertEqual(plan.status(),before)
+                self.assertEqual(self.db.execute('SELECT applied FROM staking_orders WHERE request_id=?',(rid,)).fetchone(),(0,))
+        self.settle(plan,rid,-1)
+        self.assertEqual(plan.next_stake(20),3)
+
+    def test_settlement_must_match_finite_closed_ledger_profit(self):
+        plan = ProgressionPlan(self.db, enabled=True, base_stake=1)
+        rid = self.register(plan)
+        for ledger_profit,passed_profit in ((-1,.92),(None,-1),(float('inf'),-1),('unknown',-1)):
+            with self.subTest(ledger_profit=ledger_profit,passed_profit=passed_profit):
+                with self.db:
+                    self.db.execute("UPDATE demo_orders SET status='CLOSED',profit=? WHERE request_id=?",(ledger_profit,rid))
+                before=plan.status()
+                with self.assertRaisesRegex(ValueError,'match the finite closed ledger profit'):
+                    plan.settle_order(rid,passed_profit)
+                self.assertEqual(plan.status(),before)
+                self.assertEqual(self.db.execute('SELECT applied FROM staking_orders WHERE request_id=?',(rid,)).fetchone(),(0,))
+        self.settle(plan,rid,-1)
+        self.assertEqual(plan.next_stake(20),3)
 
     def test_cancel_rejected_order_frees_binding_without_advancing(self):
         plan = ProgressionPlan(self.db, enabled=True, base_stake=10)
@@ -352,7 +382,7 @@ class ProgressionPlanTests(unittest.TestCase):
         for status in ('INTENT', 'OPEN', 'UNKNOWN'):
             with self.subTest(status=status):
                 with self.db:
-                    self.db.execute('INSERT OR REPLACE INTO demo_orders VALUES (99,?)', (status,))
+                    self.db.execute('INSERT OR REPLACE INTO demo_orders(request_id,status) VALUES (99,?)', (status,))
                 with self.assertRaises(ValueError):
                     ProgressionPlan(self.db, enabled=True, restart=True, base_stake=10)
                 self.assertEqual(plan.status()['run_id'], run_id)
@@ -365,7 +395,7 @@ class ProgressionPlanTests(unittest.TestCase):
         plan = ProgressionPlan(self.db, enabled=True, base_stake=10)
         with self.assertRaisesRegex(RuntimeError, 'force rollback'):
             with self.db:
-                self.db.execute("INSERT INTO demo_orders VALUES (1,'INTENT')")
+                self.db.execute("INSERT INTO demo_orders(request_id,status) VALUES (1,'INTENT')")
                 plan.register_order(1, 10)
                 self.assertTrue(self.db.in_transaction)
                 raise RuntimeError('force rollback')
@@ -380,7 +410,7 @@ class ProgressionPlanTests(unittest.TestCase):
         rid = self.register(plan)
         with self.assertRaisesRegex(RuntimeError, 'force rollback'):
             with self.db:
-                self.db.execute("UPDATE demo_orders SET status='CLOSED' WHERE request_id=?", (rid,))
+                self.db.execute("UPDATE demo_orders SET status='CLOSED',profit=-10 WHERE request_id=?", (rid,))
                 plan.settle_order(rid, -10)
                 self.assertTrue(self.db.in_transaction)
                 raise RuntimeError('force rollback')

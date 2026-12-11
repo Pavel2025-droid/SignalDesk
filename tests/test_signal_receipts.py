@@ -157,5 +157,55 @@ class SignalReceiptTests(unittest.TestCase):
         self.assertEqual(self.validator.call_count,2)
         self.assertEqual(result['evaluated_at'],1000.5)
 
+    def test_invalid_assessment_shape_and_nonfinite_data_are_logged_as_rejected(self):
+        for result in (None,[],{'eligible':False,'features':{'bad':float('nan')}}):
+            with self.subTest(result=result):
+                self.assessor.return_value=result
+                self.gate.cache.clear()
+                decision=self.decision()
+                self.assertFalse(decision['eligible'])
+                self.assertIn('DECISION_DATA_UNAVAILABLE',decision['reason_codes'])
+                saved=self.state.execute('SELECT eligible,decision_json FROM signal_decisions').fetchone()
+                self.assertEqual(saved[0],0)
+                self.assertFalse(json.loads(saved[1])['eligible'])
+
+    def test_invalid_telegram_ack_and_boolean_id_list_cannot_authorize(self):
+        self.delivery()
+        decision=self.decision()
+        for message_id in (0,-1,True,'99',99.0):
+            with self.subTest(message_id=message_id):
+                with self.state:
+                    self.state.execute('UPDATE deliveries SET message_id=?',(message_id,))
+                with self.assertRaises(ValueError):
+                    publish_receipts(self.state,self.writer,self.path,[self.signal],{1:decision},
+                        batch='batch',message_id=message_id,sent_at=1002.,metrics=self.metrics)
+        for ids in ('[true]','1','null','{"1":true}',None,'not-json'):
+            with self.subTest(ids=ids):
+                self.delivery()
+                with self.state:self.state.execute('UPDATE deliveries SET ids=?',(ids,))
+                with self.assertRaises(ValueError):self.publish(decision=decision)
+        self.assertEqual(self.state.execute('SELECT COUNT(*) FROM forecast_receipts').fetchone()[0],0)
+
+    def test_reader_rejects_malformed_or_boolean_batch_ids_without_exception(self):
+        self.delivery();self.publish()
+        reader=ReceiptReader(self.state_path)
+        for ids in ('[true]','1','null','{"1":true}',None,'not-json'):
+            with self.subTest(ids=ids):
+                with self.state:self.state.execute('UPDATE deliveries SET ids=?',(ids,))
+                self.assertEqual(reader.candidates(self.path,1003.),[])
+
+    def test_inconsistent_validation_arithmetic_cannot_authorize(self):
+        for field,value in (('break_even',0),('wilson_lower',1.2),('lower_expected_return',9)):
+            with self.subTest(field=field):
+                decision=self.decision()
+                decision['validation'][field]=value
+                self.delivery()
+                self.assertEqual(self.publish(decision=decision),0)
+
+    def test_changed_source_entry_price_cannot_publish_old_decision(self):
+        decision=self.decision();self.delivery()
+        with self.writer:self.writer.execute('UPDATE predictions SET entry=9.9 WHERE id=1')
+        self.assertEqual(self.publish(decision=decision),0)
+
 
 if __name__=='__main__':unittest.main()
