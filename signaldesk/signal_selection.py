@@ -20,6 +20,7 @@ from .multiple_testing import break_even, wilson_lower_adjusted
 MODEL = 'sma3_10_frozen'
 SLOTS = 3
 WARNING_SECONDS = 300
+ADMISSION_RULE_VERSION = 'selection_positive_adjusted_ev_v1'
 MOSCOW = timezone(timedelta(hours=3))
 # ISO currency codes (plus offshore yuan). Assets must contain two currencies;
 # metals, cryptocurrency symbols and stock tickers are deliberately absent.
@@ -100,13 +101,46 @@ def _has_fresh_quote(db, asset, now, epoch):
             and 0 <= now-received <= 10 and ts >= epoch and received >= epoch)
 
 
+def candidate_admission(adjusted_lower, payout):
+    """Require positive adjusted binary-payout expectation for a new series.
+
+    This descriptive admission guard never replaces the independent registered
+    forward validation and market-quality checks before a forecast is delivered.
+    """
+    rate = _payout(payout)
+    lower = (_number(adjusted_lower)
+             if type(adjusted_lower) in (int, float) else None)
+    reasons = []
+    if rate is None or rate <= 0:
+        reasons.append('ADMISSION_PAYOUT_UNAVAILABLE')
+    if lower is None or not 0 <= lower <= 1:
+        reasons.append('ADMISSION_ADJUSTED_BOUND_UNAVAILABLE')
+    threshold = expected = None
+    clears = False
+    if not reasons:
+        threshold = break_even(rate)
+        expected = lower * (1 + rate / 100) - 1
+        clears = lower > threshold and expected > 0
+        if not clears:
+            reasons.append('ADMISSION_NON_POSITIVE_ADJUSTED_EV')
+    return dict(admission_rule_version=ADMISSION_RULE_VERSION,
+                admission_eligible=not reasons, admission_reason_codes=reasons,
+                wilson_lower_adj=lower if lower is not None and 0 <= lower <= 1 else None,
+                score_adj=expected, break_even_win_rate=threshold,
+                clears_break_even_adj=clears)
+
+
 def rank_candidates(source_db, now, *, min_payout=92.0, min_samples=30,
-                    max_samples=120, window_seconds=7200):
+                    max_samples=120, window_seconds=7200, diagnostics=None):
     """Rank eligible currencies deterministically using only known outcomes.
 
     At most the latest ``max_samples`` CLOSED predictions per currency are used;
     TIE and other non-WIN/LOSS outcomes never enter the hit-rate denominator.
-    A negative conservative payout-weighted score does not reject a candidate.
+    New candidates require strictly positive payout-weighted expectation using
+    the multiple-testing-adjusted lower bound. The original descriptive score
+    still orders admitted candidates. Optional diagnostics retain each tested
+    history's admission evidence, including rejections; catalog/history filters
+    run first. This does not constitute forward validation or a probability.
     Catalog rows have no arbitrary age limit: the source can push only changes.
     """
     catalog = _catalog(source_db)
@@ -143,14 +177,17 @@ def rank_candidates(source_db, now, *, min_payout=92.0, min_samples=30,
         result.append(dict(asset=asset, payout=payout, wins=wins, n=n, ties=ties,
                            hit_rate=wins/n, wilson_lower=lower,
                            score=lower*(1+payout/100)-1, model=MODEL))
-    # Choosing the best of many assets inflates the apparent edge. The ranking is
-    # unchanged; these fields show whether the winner survives the correction.
+    # Count the entire tested family BEFORE rejecting weak candidates. Otherwise
+    # removing losers would reduce the correction and manufacture an admission.
     tests = len(result)
     for row in result:
         row['candidates_tested'] = tests
         row['wilson_lower_adj'] = wilson_lower_adjusted(row['wins'], row['n'], tests)
-        row['clears_break_even_adj'] = row['wilson_lower_adj'] > break_even(row['payout'])
-    return sorted(result, key=lambda row: (-row['score'], -row['payout'], -row['hit_rate'],
+        row.update(candidate_admission(row['wilson_lower_adj'], row['payout']))
+        if diagnostics is not None:
+            diagnostics.append(dict(row))
+    admitted = [row for row in result if row['admission_eligible']]
+    return sorted(admitted, key=lambda row: (-row['score'], -row['payout'], -row['hit_rate'],
                                             -row['n'], row['asset']))
 
 
@@ -190,6 +227,7 @@ class SelectionPolicy:
         if not math.isfinite(self.grace_seconds) or self.grace_seconds < 0:
             raise ValueError('grace_seconds must be finite and nonnegative')
         self._ranking_cache = None
+        self.last_admission = None
         self.candidate_validator = None
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS selection_state(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT NOT NULL);
@@ -415,10 +453,12 @@ class SelectionPolicy:
                     self._stop(slot_id, 'source_changed', now, ban=False, container=container, kind='closed')
             self.state.update(source_key=source_key, connection_epoch=epoch, banned=[])
             self._ranking_cache = None
+            self.last_admission = None
             changed = True
         elif epochs and self.state['connection_epoch'] != epoch:
             self.state['connection_epoch'] = epoch
             self._ranking_cache = None
+            self.last_admission = None
             changed = True
         try:
             event_top = source_db.execute('SELECT COALESCE(MAX(rowid),0) FROM asset_payout_events').fetchone()[0]
@@ -491,7 +531,18 @@ class SelectionPolicy:
                                for asset, row in catalog.items())
             if (self._ranking_cache is None or not 0 <= now-self._ranking_cache[0] < 10
                     or signature != self._ranking_cache[2]):
-                self._ranking_cache = (now, rank_candidates(source_db, now, **self.options), signature)
+                diagnostics = []
+                ranked = rank_candidates(source_db, now, diagnostics=diagnostics, **self.options)
+                reasons = {}
+                for row in diagnostics:
+                    for reason in row['admission_reason_codes']:
+                        reasons[reason] = reasons.get(reason, 0) + 1
+                self.last_admission = dict(as_of=now, rule_version=ADMISSION_RULE_VERSION,
+                    candidates_tested=len(diagnostics), admitted=len(ranked),
+                    rejected=len(diagnostics)-len(ranked), reason_counts=reasons,
+                    reason_codes=[] if diagnostics else ['ADMISSION_NO_RANKABLE_CANDIDATES'],
+                    scope='catalog_history_and_adjusted_EV_only_not_forward_authorization')
+                self._ranking_cache = (now, ranked, signature)
             candidates = [dict(row) for row in self._ranking_cache[1]]
         candidates = [row for row in candidates if row['asset'] in catalog
                       and row['asset'] not in occupied and row['asset'] not in self.state['banned']
@@ -547,11 +598,20 @@ class SelectionPolicy:
         return bool(slot and slot.get('market_ready') and _payout(slot.get('current_payout')) is not None)
 
     def snapshot(self, now):
+        admission = (dict(self.last_admission,
+                          reason_counts=dict(self.last_admission['reason_counts']),
+                          reason_codes=list(self.last_admission['reason_codes']))
+                     if self.last_admission is not None else
+                     dict(as_of=None, rule_version=ADMISSION_RULE_VERSION,
+                          candidates_tested=0, admitted=0, rejected=0, reason_counts={},
+                          reason_codes=['ADMISSION_NOT_EVALUATED'],
+                          scope='catalog_history_and_adjusted_EV_only_not_forward_authorization'))
         return dict(source_key=self.state['source_key'], connection_epoch=self.state['connection_epoch'],
                     active=self.active(now), slots={key: dict(value) for key, value in self.state['slots'].items()},
                     replacements={key: dict(value) for key, value in self.state['replacements'].items()},
                     finishing={key: dict(value) for key, value in self.state['finishing'].items()},
-                    banned=list(self.state['banned']), shortfall=SLOTS-len(self.state['slots']))
+                    banned=list(self.state['banned']), shortfall=SLOTS-len(self.state['slots']),
+                    candidate_admission=admission)
 
     def reserve_completion(self, asset, series_id, attempt_id, now):
         """Durably reserve one finishing signal before the caller starts HTTP."""

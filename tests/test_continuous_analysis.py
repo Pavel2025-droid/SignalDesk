@@ -129,12 +129,15 @@ class ContinuousAnalysisTests(unittest.TestCase):
         for state in self.supervisor.children.values():state['process'].returncode=0
         self.clock[0]=old_deadline
         self.supervisor.tick()
+        # A successful bounded segment renews immediately, without error backoff.
+        self.assertEqual(len(self.calls),6)
+        renewal_time=self.clock[0]
         self.clock[0]+=301
         self.supervisor.tick()
         self.assertEqual(len(self.calls),6)
         renewed=self.calls[3][0]
         self.assertEqual(renewed[renewed.index('--folder')+1],str(self.folder.resolve()))
-        self.assertEqual(float(renewed[renewed.index('--deadline')+1]),self.clock[0]+43200)
+        self.assertEqual(float(renewed[renewed.index('--deadline')+1]),renewal_time+43200)
         self.assertEqual(renewed[renewed.index('--max-trades')+1],'0')
 
     def test_service_stop_requests_pause_launch_and_removal_resumes_only_that_service(self):

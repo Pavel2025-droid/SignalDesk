@@ -125,6 +125,29 @@ class TradeReportTests(unittest.TestCase):
         self.assertEqual(report['summary']['ledger_quality_flag_counts']['recorded_win_profit_disagrees_with_recorded_payout'],1)
         self.assertEqual(report['orders'][0]['profit'],.89)
 
+    def test_financial_report_separates_unknown_risk_and_unrecorded_model_from_realized_cash(self):
+        path=self.source('financial',[{},dict(request_id=2,broker_id='b',created=101,
+            status='UNKNOWN',amount=10,profit=None,closed=None)])
+        report=trades.build_trade_report([path],as_of=1000)
+        finance=report['summary']['financial_assessment']
+        self.assertAlmostEqual(report['summary']['cash']['net_virtual'],.92)
+        self.assertAlmostEqual(finance['unresolved']['closed_cash_after_full_stake_loss_scenario'],-9.08)
+        self.assertIsNone(finance['account_currency'])
+        self.assertEqual(report['by_rule_version']['UNKNOWN']['unique_orders'],2)
+        self.assertEqual(report['by_runtime_run_id']['UNKNOWN']['unique_orders'],2)
+        self.assertEqual(report['by_payout']['92.0']['unique_orders'],2)
+        rendered=trades.render_trade_report(report)
+        self.assertIn('Это не записанный убыток',rendered)
+        self.assertIn('не предполагается',rendered)
+
+    def test_overflowed_unit_return_does_not_destroy_other_cash_or_report(self):
+        path=self.source('overflow',[dict(amount=1e-308,profit=1e308)])
+        report=trades.build_trade_report([path],as_of=1000)
+        self.assertEqual(report['summary']['cash']['net_virtual'],1e308)
+        self.assertEqual(report['summary']['financial_assessment']['unit_returns']['excluded'],1)
+        self.assertEqual(report['summary']['stake_normalized']['closed_usable'],0)
+        json.dumps(trades.safe(report),allow_nan=False)
+
     def test_source_error_unsupported_schema_and_missing_status_are_reported(self):
         unsupported=self.root/'signaldesk.sqlite3'
         db=sqlite3.connect(unsupported);db.execute('CREATE TABLE paper_trades(x)');db.close()

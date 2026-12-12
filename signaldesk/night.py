@@ -286,11 +286,15 @@ class NightSession:
                  stop_after_first_close=False, stake=1, progressive=False,
                  restart_progression=False, base_stake=None, min_payout=70,
                  receipt_path=None,risk_limits=None,require_receipts=False,reset_risk=False,
-                 execution_source=None):
+                 execution_source=None,defer_final_report=False):
         if type(require_receipts) is not bool or type(reset_risk) is not bool:
             raise ValueError('Execution mode flags must be explicit booleans')
         if execution_source is not None and (not allow_demo_orders or not require_receipts):
             raise ValueError('External execution source requires explicit DEMO and confirmed receipts')
+        if type(defer_final_report) is not bool or (defer_final_report and
+                (allow_demo_orders or max_trades!=0 or execution_source is not None)):
+            raise ValueError('Deferred reporting requires quote-only mode with zero orders')
+        self.defer_final_report=defer_final_report
         self.max_entry_delay = 3.0
         if type(stake) is not int or stake not in DEMO_STAKES:
             raise ValueError('Explicit fixed demo stake of 1, 10 or 20 required')
@@ -786,6 +790,7 @@ class NightSession:
                  'external_source':str(self.execution_source) if self.execution_source is not None else None,
                  'quotes_enabled':self.quotes_enabled,
                  'quote_source_mode':'collector_stream' if self.quotes_enabled else 'external_read_only',
+                 'final_report_mode':'deferred' if self.defer_final_report else 'inline',
                  'staking':staking,
                  'execution':dict(require_confirmed_telegram=self.require_receipts,
                                   max_entry_delay_seconds=self.max_entry_delay,
@@ -794,6 +799,7 @@ class NightSession:
         atomic_json(self.research.folder/'status.json',summary)
         atomic_json(self.research.folder/'summary.json',summary)
         self._last_checkpoint=now
+        return summary
 
     def session(self):
         from .subscription_schedule import ACTION_INTERVAL,prioritize_subscriptions,receive_timeout
@@ -907,15 +913,24 @@ class NightSession:
                         time.sleep(.5)
             if self.state not in ('auth_required','failed'):self.state='finished'
         finally:
-            if self.quotes_enabled:
-                self.research.evaluate(time.time())
-            self.checkpoint()
-            write_report(self.research.folder,self.research.db)
-            self.research.db.close()
-            if self.signal_source_db is not self.research.db:
-                self.signal_source_db.close()
-            if self.receipts is not None:
-                self.receipts.close()
+            try:
+                if self.quotes_enabled:
+                    self.research.evaluate(time.time())
+                final_status=self.checkpoint()
+                if not self.defer_final_report:
+                    write_report(self.research.folder,self.research.db)
+            finally:
+                self.research.db.close()
+                if self.signal_source_db is not self.research.db:
+                    self.signal_source_db.close()
+                if self.receipts is not None:
+                    self.receipts.close()
+            if self.defer_final_report:
+                # This small request is published only after final writes and
+                # DB closure. No report query belongs to the collector's exit.
+                atomic_json(self.research.folder/'final_report_request.json',dict(
+                    request_key=self.runtime_id,requested_at=time.time(),
+                    collector_pid=os.getpid(),status=final_status))
 
 
 def write_report(folder, db):
@@ -944,6 +959,8 @@ def main():
     parser.add_argument('--execution-source',type=Path,default=None,
                         help='Execute confirmed DEMO receipts from a separate read-only collector database')
     parser.add_argument('--max-trades',type=int,default=100)
+    parser.add_argument('--defer-final-report',action='store_true',
+                        help='Quote-only supervisor: queue the final report for a separate worker')
     parser.add_argument('--min-payout',type=float,default=70,
                         help='Minimum payout percentage for a new DEMO order, 0..100')
     parser.add_argument('--receipt-path',type=Path,default=None,
@@ -967,6 +984,8 @@ def main():
     parser.add_argument('--hold-awake-until',type=float,default=0,
                         help='Keep system awake briefly for the scheduled report; display remains off')
     args=parser.parse_args()
+    if args.defer_final_report and (args.allow_demo_orders or args.max_trades!=0 or args.execution_source is not None):
+        parser.error('--defer-final-report requires quote-only mode and --max-trades 0')
     if args.execution_source is not None and not args.allow_demo_orders:
         parser.error('--execution-source requires explicitly authorized --allow-demo-orders')
     if not math.isfinite(args.min_payout) or not 0<=args.min_payout<=100:
@@ -1013,7 +1032,8 @@ def main():
                      args.stop_after_first_close,stake=args.stake,progressive=args.progressive,
                      restart_progression=args.restart_progression,base_stake=args.base_stake,
                      min_payout=args.min_payout,receipt_path=args.receipt_path,risk_limits=risk_limits,
-                     require_receipts=True,reset_risk=args.reset_risk,execution_source=args.execution_source).run()
+                     require_receipts=True,reset_risk=args.reset_risk,execution_source=args.execution_source,
+                     defer_final_report=args.defer_final_report).run()
         while time.time()<args.hold_awake_until and not (args.folder/'stop.request').exists():
             time.sleep(min(5,args.hold_awake_until-time.time()))
     finally:

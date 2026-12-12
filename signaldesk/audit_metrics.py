@@ -174,7 +174,8 @@ def forecast_diagnostics(rows, payout=.92, cost=0):
 def order_diagnostics(rows):
     """R is recorded broker profit divided by the order's own actual DEMO stake."""
     closed=[row for row in rows if row.get('status')=='CLOSED' and finite(row.get('profit'))
-            and finite(row.get('amount')) and row['amount']>0]
+            and finite(row.get('amount')) and row['amount']>0
+            and finite(row['profit']/row['amount'])]
     closed.sort(key=lambda row:(row.get('closed') or row['created'],str(row.get('broker_id') or row.get('request_id'))))
     cash=return_summary(row['profit'] for row in closed)
     payouts=[row['payout'] for row in closed if finite(row.get('payout'))]

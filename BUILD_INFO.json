@@ -1,15 +1,8 @@
 {
-  "version": "2.8.1",
-  "format": "complete source; INSTALL.cmd",
-  "built_at_utc": "2026-12-11T01:47:51.160190+00:00",
-  "original_archive_sha256": "4008e2a20b5c1c9c0d019b7596292cd488ae0a070993df8441f59d5547525f3b",
-  "validation": {
-    "unit_tests": 774,
-    "unit_tests_passed": true,
-    "python": "3.13.17",
-    "ruff": "0.17.7",
-    "ruff_passed": true,
-    "pip_check_passed": true,
-    "live_orders_used_in_tests": false
-  }
+  "version": "2.8.2",
+  "built_at_utc": "2026-12-12T01:36:51.9062598Z",
+  "platform": "Windows 10/11; Python 3.11+ with Tkinter",
+  "format": "Git source snapshot",
+  "file_manifest": "MANIFEST.sha256; tracked files except manifest itself",
+  "verification_record": "TEST_RESULTS.md; Windows Python 3.13.17; 819 tests OK"
 }

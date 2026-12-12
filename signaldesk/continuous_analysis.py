@@ -77,7 +77,7 @@ def identity_matches(info, name, started, har, folder, python):
         position=args.index(flag)
         return args[position+1] if position+1<len(args) else None
     if option('-m')!={'quotes':'signaldesk.night','telegram':'signaldesk.telegram_notify',
-                     'calendar':'signaldesk.calendar_worker'}[name]:
+                     'calendar':'signaldesk.calendar_worker','report':'signaldesk.final_report_worker'}[name]:
         return False
     source=option('--source' if name=='calendar' else '--folder')
     if source is None or Path(source).resolve()!=Path(folder).resolve():
@@ -87,6 +87,10 @@ def identity_matches(info, name, started, har, folder, python):
     if name=='quotes':
         value=option('--har')
         if option('--max-trades')!='0' or value is None or Path(value).resolve()!=Path(har).resolve():
+            return False
+    if name=='report':
+        budget=option('--budget-seconds')
+        if budget is None or not budget.isdecimal() or not 1<=int(budget)<=900:
             return False
     return True
 
@@ -148,7 +152,7 @@ def child_commands(har, folder, now, *, python=None, segment_seconds=43200):
     deadline = now+segment_seconds
     return {
         'quotes':prefix+['signaldesk.night','--har',str(har),'--folder',str(folder),
-            '--deadline',str(deadline),'--max-trades','0','--min-payout','92'],
+            '--deadline',str(deadline),'--max-trades','0','--min-payout','92','--defer-final-report'],
         'telegram':prefix+['signaldesk.telegram_notify','--folder',str(folder),
             '--duration',str(segment_seconds)],
         'calendar':prefix+['signaldesk.calendar_worker','--source',str(folder),
@@ -168,6 +172,8 @@ class Supervisor:
         self.segment = 43200
         self.auth_fingerprint = None
         self.adoption_blocked = {}
+        self.report_child=None
+        self.report_blocked=None
         self.inspector,self.adopter = inspector or inspect_windows_process,adopter or WindowsProcess
         if adopt_current:
             self._adopt_saved()
@@ -230,6 +236,86 @@ class Supervisor:
             except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
                 # Never create another collector above an unverified old PID.
                 self.adoption_blocked[name]=dict(state='adoption_unverified',pid=pid)
+        report=saved.get('reporting',{})
+        if isinstance(report,dict) and report.get('pid') is not None:
+            try:
+                pid=report['pid']
+                info=self.inspector(pid)
+                if type(pid) is not int or info.get('pid')!=pid or not identity_matches(
+                        info,'report',report.get('started_at'),self.har,self.folder,sys.executable):
+                    raise ValueError()
+                self.report_child=dict(process=self.adopter(pid,info['created_ts']),
+                    started=report['started_at'],request_key=report.get('request_key'),
+                    stdout=io.BytesIO(),stderr=io.BytesIO())
+            except ProcessLookupError:
+                pass
+            except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+                self.report_blocked=dict(state='adoption_unverified',pid=report.get('pid'))
+
+    def _tick_report(self,now):
+        """The report has its own lifecycle; it never gates collector renewal."""
+        from .final_report_worker import load_request,STATUS,STOP
+        if self.report_blocked is not None:return dict(self.report_blocked)
+        state=self.report_child
+        if state is not None:
+            process=state['process']
+            code=process.poll()
+            if code is None:
+                return dict(state='running',pid=process.pid,started_at=state['started'],
+                            request_key=state['request_key'],read_only=True)
+            for name in ('stdout','stderr'):state[name].close()
+            if hasattr(process,'close'):process.close()
+            self.report_child=None
+        try:
+            request=load_request(self.folder)
+        except FileNotFoundError:
+            return dict(state='idle',read_only=True)
+        except (OSError,ValueError,TypeError,KeyError):
+            return dict(state='unavailable',error_code='REPORT_REQUEST_UNAVAILABLE',read_only=True)
+        key=request['request_key']
+        try:
+            saved=json.loads((self.folder/STATUS).read_text(encoding='utf-8'))
+            if saved.get('request_key')==key and saved.get('state') in ('completed','failed','timed_out','stopped'):
+                return dict(state=saved['state'],request_key=key,error_code=saved.get('error_code'),read_only=True)
+            if saved.get('request_key')==key and saved.get('state') in ('claimed','building') and state is None:
+                # Missing ownership after a crash is not permission to build
+                # the same large report again. A live worker can finish and
+                # publish its terminal status; otherwise the next segment wins.
+                return dict(state='pending_unverified',request_key=key,
+                            error_code='REPORT_CLAIM_UNVERIFIED',read_only=True)
+        except (OSError,ValueError,TypeError,AttributeError):
+            pass
+        if state is not None and state['request_key']==key:
+            # A crash before publishing a result is also a terminal attempt.
+            # Persist it so the next supervisor tick/restart cannot loop builds.
+            from .final_report_worker import health
+            health(self.folder,key,'failed',state['started'],code='REPORT_EXIT_WITHOUT_RESULT')
+            return dict(state='failed',request_key=key,exit_code=code,
+                        error_code='REPORT_EXIT_WITHOUT_RESULT',read_only=True)
+        if (self.folder/STOP).exists():return dict(state='paused_by_stop_request',read_only=True)
+        quote=self.children.get('quotes')
+        if quote and quote.get('process') and quote['process'].poll() is None:
+            current=self._quote_status(quote)
+            if current and current.get('runtime_id')==key:
+                return dict(state='waiting_for_collector_exit',request_key=key,read_only=True)
+        stamp=datetime.fromtimestamp(now,timezone.utc).strftime('%Y%m%d_%H%M%S')
+        out=(self.folder/('report_'+stamp+'_stdout.log')).open('ab',buffering=0)
+        err=(self.folder/('report_'+stamp+'_stderr.log')).open('ab',buffering=0)
+        command=[sys.executable,'-u','-B','-X','utf8','-E','-s','-m','signaldesk.final_report_worker',
+                 '--folder',str(self.folder),'--budget-seconds','900']
+        try:
+            from .final_report_worker import health
+            health(self.folder,key,'claimed',now)
+            process=self.popen(command,cwd=self.workspace,stdin=subprocess.DEVNULL,stdout=out,stderr=err,
+                               creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        except OSError:
+            out.close();err.close()
+            # Persist an explicit failure, rather than retrying every two seconds.
+            from .final_report_worker import health
+            health(self.folder,key,'failed',now,code='REPORT_START_FAILED')
+            return dict(state='failed',request_key=key,error_code='REPORT_START_FAILED',read_only=True)
+        self.report_child=dict(process=process,started=now,request_key=key,stdout=out,stderr=err)
+        return dict(state='starting',pid=process.pid,started_at=now,request_key=key,read_only=True)
 
     def _quote_status(self,state):
         try:
@@ -252,6 +338,7 @@ class Supervisor:
                 continue
             state = self.children.get(name)
             process=state.get('process') if state else None
+            quote_status=None
             if name=='quotes' and state:
                 quote_status=self._quote_status(state)
                 if quote_status and quote_status.get('state')=='auth_required' and self.auth_fingerprint is None:
@@ -264,10 +351,13 @@ class Supervisor:
                     pid=process.pid,started_at=state['started'])
                 if name=='quotes' and self.auth_fingerprint is not None:
                     statuses[name]['auth_har_fingerprint']=self.auth_fingerprint
+                elif name=='quotes' and quote_status and quote_status.get('state') in ('finished','failed'):
+                    statuses[name].update(state='finalizing',collector_state=quote_status['state'],
+                                         instruction='Waiting for the previous collector process to exit; no duplicate is started')
                 continue
             if state and not state.get('closed'):
                 state['stdout'].close();state['stderr'].close();state['closed']=True
-                state['retry_at'] = now+min(300,5*2**min(state['failures'],6))
+                state['retry_at'] = now if process and process.poll()==0 else now+min(300,5*2**min(state['failures'],6))
                 if process and hasattr(process,'close'):
                     process.close()
             if name=='quotes' and self.auth_fingerprint is not None:
@@ -310,14 +400,21 @@ class Supervisor:
             self.children[name] = dict(process=process,started=now,stdout=out,stderr=err,failures=failures,
                 har_fingerprint=self._har_fingerprint())
             statuses[name] = dict(state='starting',pid=process.pid,started_at=now)
+        try:
+            reporting=self._tick_report(now)
+        except (OSError,ValueError,TypeError):
+            reporting=dict(state='unavailable',error_code='REPORT_STATUS_UNAVAILABLE',read_only=True)
         result = dict(at_utc=datetime.fromtimestamp(now,timezone.utc).isoformat(),
             mode='CONTINUOUS_ANALYSIS_ONLY',trading_enabled=False,source_folder=str(self.folder),
-            started_at=self.started,supervisor_pid=os.getpid(),services=statuses,
+            started_at=self.started,supervisor_pid=os.getpid(),services=statuses,reporting=reporting,
             instruction='Continuous while this Windows session is running; stop via continuous.stop.request')
         atomic_json(self.root/'continuous_status.json',result)
         return result
 
     def shutdown(self):
+        if self.report_child is not None:
+            from .final_report_worker import STOP
+            (self.folder/STOP).write_text('stop\n',encoding='ascii')
         for name in self.children:
             target = self.folder if name=='quotes' else self.root/('telegram' if name=='telegram' else 'calendar')
             target.mkdir(parents=True,exist_ok=True)
@@ -334,6 +431,12 @@ class Supervisor:
                 child['stdout'].close();child['stderr'].close()
             if hasattr(child['process'],'close'):
                 child['process'].close()
+        if self.report_child is not None:
+            child=self.report_child
+            try:child['process'].wait(timeout=max(.1,end-time.monotonic()))
+            except subprocess.TimeoutExpired:pass
+            for name in ('stdout','stderr'):child[name].close()
+            if hasattr(child['process'],'close'):child['process'].close()
 
 
 def main(argv=None):
@@ -363,7 +466,8 @@ def main(argv=None):
         # Validate adoption before changing the published session or stop flags.
         supervisor = Supervisor(args.har,folder,root,adopt_current=args.adopt_current)
         targets=(root/'continuous.stop.request',) if args.adopt_current else (
-            root/'continuous.stop.request',folder/'stop.request',root/'telegram'/'stop.request',root/'calendar'/'stop.request')
+            root/'continuous.stop.request',folder/'stop.request',root/'telegram'/'stop.request',root/'calendar'/'stop.request',
+            folder/'final_report.stop.request')
         for target in targets:
             target.unlink(missing_ok=True)
         atomic_json(root/'active_analysis_session.json',dict(mode='CONTINUOUS_DEMO_ANALYTICS',

@@ -190,6 +190,55 @@ def deduplicate_orders(occurrences):
     return sorted(result,key=lambda row:(row['created'] if row['created'] is not None else float('inf'),row['order_key']))
 
 
+def financial_assessment(orders):
+    """Describe sizing and unresolved ledger risk without inferring an edge.
+
+    Unit returns use recorded profit / recorded stake, not an assumed payout.
+    The full-stake loss case is a stress scenario, never a settlement label.
+    """
+    closed=[row for row in orders if row['status']=='CLOSED' and finite(row.get('profit'))]
+    usable=[row for row in closed if finite(row.get('amount')) and row['amount']>0
+            and finite(row['profit']/row['amount'])]
+    returns=[row['profit']/row['amount'] for row in usable]
+    turnover=math.fsum(row['amount'] for row in usable)
+    matched_cash=math.fsum(row['profit'] for row in usable)
+    uncertain=[row for row in orders if row['status']!='REJECTED'
+               and not (row['status']=='CLOSED' and finite(row.get('profit')))]
+    unknown=[row for row in uncertain if not finite(row.get('amount')) or row['amount']<=0
+             or 'amount_copy_conflict' in row.get('conflict_reasons',[])]
+    known=[row for row in uncertain if row not in unknown]
+    exposure=math.fsum(row['amount'] for row in known)
+    net=math.fsum(row['profit'] for row in closed)
+    mean=math.fsum(returns)/len(returns) if returns else None
+    rules=sorted({str(row.get('rule_version') or 'UNRECORDED') for row in orders})
+    runtimes=sorted({str(row.get('runtime_run_id') or 'UNRECORDED') for row in orders})
+    flags=[]
+    if uncertain:flags.append('UNRESOLVED_LEDGER_EXPOSURE')
+    if unknown:flags.append('UNBOUNDED_BY_AVAILABLE_STAKE_METADATA')
+    if len(usable)!=len(closed):flags.append('INCOMPLETE_UNIT_RETURN_COVERAGE')
+    if matched_cash>0 and mean is not None and mean<0:flags.append('POSITIVE_CASH_NEGATIVE_UNIT_RETURN')
+    if 'UNRECORDED' in rules:flags.append('MODEL_VERSION_NOT_RECORDED')
+    if 'UNRECORDED' in runtimes:flags.append('RUNTIME_NOT_RECORDED')
+    if len(rules)>1:flags.append('MIXED_MODEL_PROVENANCE')
+    if len(runtimes)>1:flags.append('MIXED_RUNTIME_PROVENANCE')
+    return dict(scope='descriptive_recorded_DEMO_ledger_not_strategy_validation',
+        account_currency=None,currency_state='not_inferred_from_ledger',
+        unit_returns=dict(n=len(returns),closed_finite_profit=len(closed),
+            excluded=len(closed)-len(returns),sum_per_one_unit_stake=math.fsum(returns),
+            mean_per_one_unit_stake=mean,payout_assumed=False,
+            interpretation='recorded_profit_divided_by_each_own_stake; not_account_ROI_or_OOS_edge'),
+        turnover=dict(closed_usable_stakes=turnover,matched_recorded_profit=matched_cash,
+            return_on_closed_staked_amount=matched_cash/turnover if turnover else None,
+            interpretation='stake_weighted_recorded_return; excludes_unresolved_orders; not_account_ROI'),
+        unresolved=dict(orders=len(uncertain),status_counts=dict(sorted(Counter(row['status'] for row in uncertain).items())),
+            known_stake_orders=len(known),known_stake_virtual=exposure,unknown_stake_orders=len(unknown),
+            full_stake_loss_scenario_virtual=exposure if not unknown else None,
+            closed_cash_after_full_stake_loss_scenario=net-exposure if not unknown else None,
+            scope='recorded_uncertain_orders_only; scenario_not_realized_loss_or_account_exposure'),
+        provenance=dict(rule_versions=rules,runtime_ids=runtimes),reason_codes=flags,
+        validated_strategy_edge=None,real_money_readiness='NOT_ESTABLISHED_BY_LEDGER_REPORT')
+
+
 def _summary(orders):
     cash=[row for row in orders if row['status']=='CLOSED' and finite(row['profit'])]
     cash.sort(key=lambda row:(row.get('closed') if finite(row.get('closed')) else row.get('created') or 0,
@@ -222,6 +271,7 @@ def _summary(orders):
             max_drawdown_virtual=money['max_drawdown_additive_r'],scope='finite_CLOSED_profit_only_not_account_balance'),
         missing_stake_for_R=sum(not finite(row['amount']) or row['amount']<=0 for row in cash),
         chronology_missing_orders=len(orders)-len(timed_orders),stake_normalized=order_diagnostics(timed_orders),
+        financial_assessment=financial_assessment(orders),
         ledger_quality_flag_counts=dict(sorted(Counter(flag for row in orders for flag in row['ledger_quality_flags']).items())))
 
 
@@ -233,11 +283,11 @@ def build_trade_report(paths,as_of=None):
         info,items=_read_source(path,source_id,as_of);sources.append(info);occurrences.extend(items)
     orders=deduplicate_orders(occurrences)
     groups={}
-    for field in ('asset','direction','profile'):
+    for field in ('asset','direction','profile','rule_version','runtime_run_id','payout'):
         parts=defaultdict(list)
         for row in orders:parts[str(row.get(field) or 'UNKNOWN')].append(row)
         groups['by_'+field]={key:_summary(rows) for key,rows in sorted(parts.items())}
-    return dict(schema_version=1,snapshot_id=uuid.uuid4().hex,as_of_ts=as_of,
+    return dict(schema_version=2,snapshot_id=uuid.uuid4().hex,as_of_ts=as_of,
         as_of_utc=datetime.fromtimestamp(as_of,timezone.utc).isoformat(),mode='READ_ONLY_LOCAL_DEMO_ORDER_STATISTICS',
         summary=_summary(orders),**groups,sources=sources,orders=orders,occurrences=occurrences,
         accounting=dict(source_rows=sum(info['rows_total'] for info in sources),included_occurrences=len(occurrences),
@@ -256,6 +306,7 @@ def build_trade_report(paths,as_of=None):
             'Undated CLOSED rows retain recorded profit; drawdown sorts them by creation as a documented fallback, not a proven settlement time.',
             'Historical staking base is not inferred from amount or current staking_state. Unregistered orders may be fixed mode or missing registration.',
             'Descriptive groups and intervals are not trading probabilities, selected winners, or evidence for parameter tuning.',
+            'No account currency or equity is inferred. Turnover return is not account ROI; unresolved full-stake losses are scenarios only.',
         ])
 
 
@@ -265,6 +316,7 @@ def render_trade_report(report):
     period=s.get('date_range',{})
     latest_close=s.get('latest_closed_at_msk') or 'н/д'
     normalized=s['stake_normalized']['returns']
+    finance=s['financial_assessment'];unit=finance['unit_returns'];risk=finance['unresolved']
     lines=['# Аналитика сохранённых DEMO-сделок','',f"Срез UTC: {report['as_of_utc']}.",
         f"Период создания сохранённых заявок МСК: {period.get('first_created_at_msk') or 'н/д'} — {period.get('latest_created_at_msk') or 'н/д'}.",
         f"Последнее сохранённое закрытие МСК: {latest_close}; UTC: {s.get('latest_closed_at_utc') or 'н/д'}.",
@@ -275,6 +327,10 @@ def render_trade_report(report):
         f"Максимальная просадка суммы закрытий: {cash['max_drawdown_virtual']:.2f}.",
         f"PF по записанному profit: {_format(cash['profit_factor'],4)}; средний WIN: {_format(cash['average_win_virtual'],2,True)}; средний LOSS: {_format(cash['average_loss_virtual'],2,True)} виртуальных единиц.",
         f"Нормировка на ставку (1 R = размер ставки): среднее {_format(normalized['mean_r'],4,True)} R на закрытие; PF единичной ставки: {_format(normalized['profit_factor'],4)}.",
+        f"Единичная ставка по записанным profit/amount: {unit['n']} из {unit['closed_finite_profit']} закрытий; среднее {_format(unit['mean_per_one_unit_stake'],4,True)}. Выплата 92% не подставлялась.",
+        f"Неопределённые заявки: {risk['orders']}; известная сумма ставок {_format(risk['known_stake_virtual'])}; неизвестная сумма у {risk['unknown_stake_orders']} заявок.",
+        f"Сценарий потери полных ставок неопределённых заявок: {_format(risk['full_stake_loss_scenario_virtual'])}; CLOSED плюс этот сценарий: {_format(risk['closed_cash_after_full_stake_loss_scenario'],2,True)} виртуальных единиц. Это не записанный убыток.",
+        f"Финансовые ограничения вывода: {packed(finance['reason_codes'])}. Валюта счёта не предполагается; доходность счёта и преимущество стратегии этим отчётом не установлены.",
         f"Статусы: {packed(s['status_counts'])}.",f"Дубли источников: {a['duplicate_occurrences']}; конфликтных ключей: {a['conflict_keys']}.",
         f"Ошибок источников: {a['source_errors']}; без схемы demo_orders: {a['unsupported_sources']}.",
         f"Флаги качества журнала: {packed(s['ledger_quality_flag_counts'])}.",'',
@@ -282,7 +338,7 @@ def render_trade_report(report):
     interval=s['wilson95_descriptive']
     if interval['lower'] is not None:
         lines.insert(9,f"Описательный 95%-интервал доли WIN: {100*interval['lower']:.2f}–{100*interval['upper']:.2f}% по {interval['n']} WIN/LOSS; это не вероятность следующей сделки.")
-    for field in ('by_asset','by_direction','by_profile'):
+    for field in ('by_asset','by_direction','by_profile','by_rule_version','by_runtime_run_id','by_payout'):
         for name,item in report[field].items():
             label=str(name).replace('|','\\|').replace('\n',' ')
             mean_r=item['stake_normalized']['returns']['mean_r']

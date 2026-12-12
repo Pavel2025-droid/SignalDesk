@@ -386,16 +386,22 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(row['hit_rate'], 109/119)
 
     def test_payout_weighted_conservative_score_and_deterministic_ties(self):
-        self.asset('USDJPY', wins=15, payout=95)
-        self.asset('GBPUSD', wins=15, payout=95)
-        self.asset('EURUSD', wins=15, payout=99)
+        self.asset('USDJPY', wins=28, payout=95)
+        self.asset('GBPUSD', wins=28, payout=95)
+        self.asset('EURUSD', wins=28, payout=99)
         ranked = rank_candidates(self.source, self.now)
         self.assertEqual([row['asset'] for row in ranked], ['EURUSD', 'GBPUSD', 'USDJPY'])
-        self.assertLess(ranked[0]['score'], 0)  # Eligibility does not imply an edge.
-        lower = wilson_lower(15, 30)
+        self.assertTrue(all(row['score_adj'] > 0 for row in ranked))
+        lower = wilson_lower(28, 30)
         self.assertAlmostEqual(ranked[0]['score'], lower*1.99-1)
-        self.assertAlmostEqual(lower, 0.3315412564)
         self.assertNotIn('probability', ranked[0])
+        # A deterministic ranking of losing candidates must not fill the slots.
+        self.source.execute("UPDATE predictions SET outcome=CASE WHEN id%30 BETWEEN 1 AND 15 THEN 'WIN' ELSE 'LOSS' END")
+        rejected = []
+        self.assertEqual(rank_candidates(self.source, self.now, diagnostics=rejected), [])
+        self.assertEqual(len(rejected), 3)
+        self.assertTrue(all(row['score'] < 0 and not row['admission_eligible'] for row in rejected))
+        self.assertAlmostEqual(wilson_lower(15, 30), 0.3315412564)
 
     def test_multiple_testing_fields_do_not_change_the_ranking(self):
         for asset in ('EURUSD', 'GBPUSD', 'USDJPY'):
