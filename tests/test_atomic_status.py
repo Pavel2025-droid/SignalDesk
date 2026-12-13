@@ -99,7 +99,7 @@ class AtomicStatusTests(unittest.TestCase):
                 raise sharing_error
             return real_replace(source, target)
 
-        with patch.object(atomic_status.os, 'name', 'nt'), \
+        with patch.object(atomic_status, 'IS_WINDOWS', True), \
              patch.object(atomic_status.os, 'replace', side_effect=replace), \
              patch.object(atomic_status.time, 'sleep') as sleeper:
             atomic_status.atomic_json(self.target, {'new': True})
@@ -111,12 +111,25 @@ class AtomicStatusTests(unittest.TestCase):
         sharing_error = PermissionError('persistent sharing violation')
         sharing_error.winerror = 32
         previous = self.target.read_bytes()
-        with patch.object(atomic_status.os, 'name', 'nt'), \
+        with patch.object(atomic_status, 'IS_WINDOWS', True), \
              patch.object(atomic_status.os, 'replace', side_effect=sharing_error) as replacement, \
              patch.object(atomic_status.time, 'sleep') as sleeper, self.assertRaises(PermissionError):
             atomic_status.atomic_json(self.target, {'new': True})
         self.assertEqual(replacement.call_count, 5)
         self.assertAlmostEqual(sum(call.args[0] for call in sleeper.call_args_list), .15)
+        self.assertEqual(self.target.read_bytes(), previous)
+        self.assertEqual(list(self.root.iterdir()), [self.target])
+
+    def test_sharing_violation_is_not_retried_off_windows(self):
+        sharing_error = PermissionError('permission denied')
+        sharing_error.winerror = 32
+        previous = self.target.read_bytes()
+        with patch.object(atomic_status, 'IS_WINDOWS', False), \
+             patch.object(atomic_status.os, 'replace', side_effect=sharing_error) as replacement, \
+             patch.object(atomic_status.time, 'sleep') as sleeper, self.assertRaises(PermissionError):
+            atomic_status.atomic_json(self.target, {'new': True})
+        self.assertEqual(replacement.call_count, 1)
+        sleeper.assert_not_called()
         self.assertEqual(self.target.read_bytes(), previous)
         self.assertEqual(list(self.root.iterdir()), [self.target])
 

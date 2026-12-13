@@ -61,7 +61,7 @@ def payout_at(events, asset, ts):
     return entry[1][index], entry[2][index]
 
 
-def realized_by_payout(db, since=None, until=None, model=MODEL):
+def realized_by_payout(db, since=None, until=None, model=MODEL, asset=None):
     """Forecast outcome scenario at each recorded payout, never broker PnL.
 
     SQLite read/schema failures propagate to the caller instead of reporting
@@ -75,6 +75,9 @@ def realized_by_payout(db, since=None, until=None, model=MODEL):
     query = '''SELECT asset,created,outcome FROM predictions
         WHERE model=? AND status='CLOSED' AND outcome IN ('WIN','LOSS')'''
     params = [model]
+    if asset is not None:
+        query += ' AND asset=?'
+        params.append(asset)
     if since is not None:
         query += ' AND created>=?'
         params.append(since)
@@ -84,8 +87,8 @@ def realized_by_payout(db, since=None, until=None, model=MODEL):
     rows = db.execute(query + ' ORDER BY created', params).fetchall()
     known = wins = unknown = unavailable = 0
     payout_sum = required_sum = result_sum = 0.0
-    for asset, created, outcome in rows:
-        found = payout_at(events, asset, created)
+    for row_asset, created, outcome in rows:
+        found = payout_at(events, row_asset, created)
         if found is None:
             unknown += 1
             continue
@@ -100,12 +103,18 @@ def realized_by_payout(db, since=None, until=None, model=MODEL):
         result_sum += payout / 100 if won else -1.0
     summary = dict(state='ready', return_basis='CLOSED_FORECAST_FIXED_STAKE_SCENARIO',
                    executed_trade_profit=False,
-                   model=model, closed_decisive=len(rows), with_known_payout=known,
+                   label_evidence='stored_labels_not_independently_replayed',
+                   time_filter_scope='forecast_formation_times_current_stored_labels_not_historical_asof',
+                   aggregate_threshold_scope='descriptive_mean_of_individual_thresholds_not_variable_payout_EV_test',
+                   win_rate_minus_required_is_profitability_test=False,
+                   model=model, asset=asset, closed_decisive=len(rows), with_known_payout=known,
                    payout_unknown=unknown, asset_unavailable_at_signal=unavailable,
                    wins=wins, win_rate=wins / known if known else None,
                    mean_payout_percent=payout_sum / known if known else None,
                    mean_required_win_rate=required_sum / known if known else None,
                    realized_return_per_stake=result_sum / known if known else None)
+    summary['payout_coverage']=known/len(rows) if rows else None
+    summary['cohort_complete_for_payout_scenario']=bool(rows) and unknown==0 and unavailable==0
     if known:
         summary['win_rate_minus_required'] = summary['win_rate'] - summary['mean_required_win_rate']
     return summary

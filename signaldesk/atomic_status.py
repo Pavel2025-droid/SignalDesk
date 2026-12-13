@@ -12,6 +12,10 @@ from pathlib import Path
 import tempfile
 import time
 
+# A module constant, so tests can exercise the Windows branch on any platform
+# without patching ``os.name`` (which breaks ``pathlib`` off Windows).
+IS_WINDOWS = os.name == 'nt'
+
 
 def _replace(source, target):
     # Windows readers/antivirus or another writer can briefly deny a rename.
@@ -21,7 +25,7 @@ def _replace(source, target):
             os.replace(source, target)
             return
         except PermissionError as error:
-            if os.name != 'nt' or getattr(error, 'winerror', None) not in (5, 32, 33) or attempt == 4:
+            if not IS_WINDOWS or getattr(error, 'winerror', None) not in (5, 32, 33) or attempt == 4:
                 raise
             time.sleep(.01 * 2**attempt)
 

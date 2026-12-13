@@ -26,6 +26,17 @@ class PayoutHistoryTests(unittest.TestCase):
         self.db.execute("INSERT INTO predictions(asset,model,created,due,status,outcome) VALUES (?,?,?,?,'CLOSED',?)",
                         (asset, model, created, created + 60, outcome))
 
+    def test_asset_filter_limits_the_cohort(self):
+        self.payout('EURUSD', 1, 92)
+        self.payout('GBPUSD', 1, 80)
+        self.closed('EURUSD', 10, 'WIN')
+        self.closed('GBPUSD', 20, 'LOSS')
+        both = realized_by_payout(self.db)
+        eur = realized_by_payout(self.db, asset='EURUSD')
+        self.assertEqual((both['with_known_payout'], both['asset']), (2, None))
+        self.assertEqual((eur['with_known_payout'], eur['wins'], eur['asset']), (1, 1, 'EURUSD'))
+        self.assertEqual(realized_by_payout(self.db, asset='USDJPY')['with_known_payout'], 0)
+
     def test_payout_in_force_at_the_moment_of_the_signal(self):
         self.payout('EURUSD', 100, 92)
         self.payout('EURUSD', 200, 80)

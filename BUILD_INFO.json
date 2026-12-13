@@ -1,8 +1,9 @@
 {
-  "version": "2.8.2",
-  "built_at_utc": "2026-12-12T01:36:51.9062598Z",
+  "version": "2.10.1",
+  "built_at_utc": "2026-12-13T10:24:28.265330+00:00",
   "platform": "Windows 10/11; Python 3.11+ with Tkinter",
   "format": "Git source snapshot",
   "file_manifest": "MANIFEST.sha256; tracked files except manifest itself",
-  "verification_record": "TEST_RESULTS.md; Windows Python 3.13.17; 819 tests OK"
+  "verification_record": "TEST_RESULTS.md; Windows Python 3.13.17; 936 tests OK",
+  "integration_base": "f13bb0b63369f1f5c22bfca1b6fc9b26cf36444f"
 }
