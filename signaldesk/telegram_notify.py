@@ -877,4 +877,7 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    # MultiDispatcher imports the canonical module. Delegate the CLI there so
+    # its ContextVar and TelegramError class are the same objects as ours.
+    from .telegram_notify import main as canonical_main
+    raise SystemExit(canonical_main())

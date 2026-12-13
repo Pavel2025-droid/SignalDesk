@@ -1,6 +1,10 @@
 """Bounded source scans and cancellation; temporary SQLite and fake HTTP only."""
 from pathlib import Path
+import json
+import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -201,6 +205,66 @@ class TelegramPollBudgetTests(unittest.TestCase):
         for value in (0, -1, 11, True, float('nan'), float('inf')):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 tg.Notifier(self.client, 123, self.store, source_poll_seconds=value)
+
+    def test_real_module_entrypoint_shares_budget_and_error_identity_with_dispatcher(self):
+        # A startup-only harness replaces canonical main with a local probe.
+        # Before the CLI delegation fix, __main__.main bypasses that probe and
+        # fails against the isolated empty settings directory. No network or
+        # user credentials are available in either case.
+        harness = self.root / 'entrypoint-harness'
+        harness.mkdir()
+        (harness / 'sitecustomize.py').write_text('''
+import json, os, socket, urllib.request, warnings
+from pathlib import Path
+from unittest.mock import Mock, patch
+warnings.filterwarnings('ignore', message=".*found in sys.modules.*", category=RuntimeWarning)
+def forbidden(*args, **kwargs):
+    raise AssertionError('Network is forbidden in the module-entrypoint test')
+socket.create_connection = forbidden
+urllib.request.OpenerDirector.open = forbidden
+from signaldesk import telegram_notify as tg, multi_notifications as multi
+def probe_main(argv=None):
+    path = Path(os.environ['SIGNALDESK_TEST_SOURCE'])
+    store = tg.DeliveryStore(path.parent.parent / 'probe-state', path)
+    client = Mock()
+    notifier = tg.Notifier(client, 123, store, multi_pair=True, source_poll_seconds=.02)
+    def heavy(self, source):
+        db = multi.tg.open_source(source)
+        try:
+            db.execute('BEGIN')
+            db.execute('WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n) SELECT sum(x) FROM n').fetchone()
+            raise AssertionError('Unbounded SQL escaped cancellation')
+        finally:
+            db.close()
+    try:
+        with patch.object(multi.MultiDispatcher, 'poll', heavy):
+            result = notifier.poll(path)
+        assert result == 0
+        assert notifier.last_poll_status['error_code'] == 'SOURCE_POLL_BUDGET_EXCEEDED'
+        assert client.call.call_count == 0
+        assert multi.tg is tg
+        assert multi.tg.TelegramError is tg.TelegramError
+        try:
+            raise tg.TelegramError('TEST_UNCERTAIN', uncertain=True)
+        except multi.tg.TelegramError as error:
+            assert error.uncertain
+        print(json.dumps(dict(canonical_main=True, sql_cancelled=True, same_error_class=True)))
+        return 0
+    finally:
+        store.close()
+tg.main = probe_main
+''', encoding='utf-8')
+        env = dict(os.environ)
+        env['PYTHONPATH'] = str(harness) + os.pathsep + str(Path(__file__).parents[1])
+        env['PYTHONNOUSERSITE'] = '1'
+        env['LOCALAPPDATA'] = str(self.root / 'isolated-local-data')
+        env['XDG_DATA_HOME'] = str(self.root / 'isolated-local-data')
+        env['SIGNALDESK_TEST_SOURCE'] = str(self.path)
+        result = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-m', 'signaldesk.telegram_notify'],
+                                cwd=harness, env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(json.loads(result.stdout),
+                         dict(canonical_main=True, sql_cancelled=True, same_error_class=True))
 
 
 if __name__ == '__main__':
