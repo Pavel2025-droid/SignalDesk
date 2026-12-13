@@ -275,7 +275,7 @@ class TelegramNotifyTests(unittest.TestCase):
             pointer.write_text(json.dumps({'folder': str(path.parent)}), encoding='utf-8-sig')
             os.utime(pointer, (stamp, stamp))
         with patch.object(tg, 'data_folder', return_value=pointers):
-            self.assertEqual(tg.resolve_source(), other)
+            self.assertEqual(tg.resolve_source(), other.resolve())
 
     def test_missing_config_is_clear_and_preview_needs_no_credential(self):
         from signaldesk.telegram_setup import SetupError

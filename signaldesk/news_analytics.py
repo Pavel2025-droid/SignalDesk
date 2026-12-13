@@ -40,7 +40,7 @@ def _stamp(value):
     if number is None:
         return 'н/д'
     try:
-        return datetime.fromtimestamp(number, MOSCOW).strftime('%d.%m %H:%M МСК')
+        return datetime.fromtimestamp(number, MOSCOW).strftime('%d.%m %H:%M') + ' МСК'
     except (OverflowError, ValueError, OSError):
         return 'н/д'
 

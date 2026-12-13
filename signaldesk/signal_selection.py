@@ -335,7 +335,7 @@ class SelectionPolicy:
         payload = dict(asset=slot['asset'], slot=slot['slot'], reason='payout_decreased',
                        baseline_payout=slot['baseline_payout'], current_payout=slot['current_payout'],
                        phase='finishing', finish_started=now, finish_until=slot['finish_until'])
-        when = datetime.fromtimestamp(slot['finish_until'], MOSCOW).strftime('%H:%M:%S МСК')
+        when = datetime.fromtimestamp(slot['finish_until'], MOSCOW).strftime('%H:%M:%S') + ' МСК'
         slot['finish_notice_id'] = self._notice('finishing',
             f"Выплата {slot['asset']} снизилась до {slot['current_payout']:g}%. "
             f"Сигналы этой серии продолжаются ещё 5 минут, до {when}, в том числе при выплате ниже 92%. "
@@ -425,7 +425,7 @@ class SelectionPolicy:
                        **plan_direction(source_db, metrics['asset'], now))
         if replacement_for:
             payload['replacement_for'] = replacement_for['asset']
-        when = datetime.fromtimestamp(earliest, MOSCOW).strftime('%H:%M МСК')
+        when = datetime.fromtimestamp(earliest, MOSCOW).strftime('%H:%M') + ' МСК'
         text = (f"План серии: {metrics['asset']}, выплата {payout:g}%. "
                 f"Исторический результат: {metrics['wins']}/{metrics['n']} ({metrics['hit_rate']:.1%}). "
                 f"Начало не раньше {when} и через 5 минут после доставки предупреждения; "

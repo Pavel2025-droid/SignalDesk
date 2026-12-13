@@ -185,8 +185,8 @@ class TradeReportTests(unittest.TestCase):
         path=self.source('found',[{}]);(self.root/'unrelated.sqlite3').touch()
         main=self.root/'signaldesk.sqlite3';main.touch()
         found=trades.discover_sources(self.root)
-        self.assertEqual(set(found),{path,main})
-        self.assertEqual(trades.discover_sources(self.root,explicit_sources=[path]),[path])
+        self.assertEqual(set(found),{path.resolve(),main.resolve()})
+        self.assertEqual(trades.discover_sources(self.root,explicit_sources=[path]),[path.resolve()])
 
 
 if __name__=='__main__':unittest.main()
