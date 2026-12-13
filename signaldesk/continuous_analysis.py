@@ -78,7 +78,8 @@ def identity_matches(info, name, started, har, folder, python):
         return args[position+1] if position+1<len(args) else None
     if option('-m')!={'quotes':'signaldesk.night','telegram':'signaldesk.telegram_notify',
                      'calendar':'signaldesk.calendar_worker','report':'signaldesk.final_report_worker',
-                     'learning':'signaldesk.learning_worker'}[name]:
+                     'learning':'signaldesk.learning_worker','archive':'signaldesk.archive_audit',
+                     'evaluation':'signaldesk.shadow_evaluation','operations':'signaldesk.operations'}[name]:
         return False
     source=option('--source' if name=='calendar' else '--folder')
     if source is None or Path(source).resolve()!=Path(folder).resolve():
@@ -146,13 +147,14 @@ class WindowsProcess:
             self.api.CloseHandle(self.handle);self.handle=None
 
 
-def child_commands(har, folder, now, *, python=None, segment_seconds=43200, learning_enabled=False):
+def child_commands(har, folder, now, *, python=None, segment_seconds=43200, learning_enabled=False,
+                   validation_enabled=False,notify_telegram=False):
     if type(segment_seconds) is not int or not 60<=segment_seconds<=43200:
         raise ValueError('Research segments must last between one minute and twelve hours')
     prefix = [python or sys.executable,'-u','-B','-X','utf8','-E','-s','-m']
     deadline = now+segment_seconds
-    if type(learning_enabled) is not bool:
-        raise ValueError('learning_enabled must be boolean')
+    if any(type(value) is not bool for value in (learning_enabled,validation_enabled,notify_telegram)):
+        raise ValueError('Feature settings must be boolean')
     commands = {
         'quotes':prefix+['signaldesk.night','--har',str(har),'--folder',str(folder),
             '--deadline',str(deadline),'--max-trades','0','--min-payout','92','--defer-final-report'],
@@ -164,6 +166,13 @@ def child_commands(har, folder, now, *, python=None, segment_seconds=43200, lear
     if learning_enabled:
         commands['learning']=prefix+['signaldesk.learning_worker','--folder',str(folder),
             '--batch-size','512','--deadline',str(deadline)]
+    if validation_enabled:
+        commands['archive']=prefix+['signaldesk.archive_audit','--folder',str(folder),
+            '--batch-size','512','--deadline',str(deadline)]
+        commands['evaluation']=prefix+['signaldesk.shadow_evaluation','--folder',str(folder),
+            '--deadline',str(deadline)]
+        commands['operations']=prefix+['signaldesk.operations','--folder',str(folder),
+            '--deadline',str(deadline)]+(['--notify-telegram'] if notify_telegram else [])
     return commands
 
 
@@ -181,13 +190,29 @@ def learning_config(root):
     return value['enabled']
 
 
+def validation_config(root):
+    path=Path(root)/'validation_config.json'
+    try:
+        if path.stat().st_size>4096:raise ValueError('Validation config too large')
+        value=json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return dict(enabled=False,notify_telegram=False)
+    if (not isinstance(value,dict) or type(value.get('schema_version')) is not int
+            or value['schema_version']!=1 or value.get('mode')!='ANALYSIS_ONLY'
+            or type(value.get('enabled')) is not bool or type(value.get('notify_telegram')) is not bool):
+        raise ValueError('Validation config must be explicit analysis-only booleans')
+    return dict(enabled=value['enabled'],notify_telegram=value['notify_telegram'])
+
+
 class Supervisor:
     def __init__(self, har, folder, root, *, popen=None, clock=None,adopt_current=False,
-                 inspector=None,adopter=None,learning_enabled=False):
-        if type(learning_enabled) is not bool:
-            raise ValueError('learning_enabled must be boolean')
+                 inspector=None,adopter=None,learning_enabled=False,validation_enabled=False,notify_telegram=False):
+        if any(type(value) is not bool for value in (learning_enabled,validation_enabled,notify_telegram)):
+            raise ValueError('Feature settings must be boolean')
         self.learning_enabled=learning_enabled
-        self.service_names=('quotes','telegram','calendar')+(('learning',) if learning_enabled else ())
+        self.validation_enabled,self.notify_telegram=validation_enabled,notify_telegram
+        self.service_names=(('quotes','telegram','calendar')+(('learning',) if learning_enabled else ())
+                            +(('archive','evaluation','operations') if validation_enabled else ()))
         self.har,self.folder,self.root = Path(har).resolve(),Path(folder).resolve(),Path(root).resolve()
         self.popen,self.clock = popen or subprocess.Popen,clock or time.time
         self.children = {}
@@ -356,7 +381,8 @@ class Supervisor:
     def tick(self):
         now = self.clock()
         commands = child_commands(self.har,self.folder,now,segment_seconds=self.segment,
-                                  learning_enabled=self.learning_enabled)
+                                  learning_enabled=self.learning_enabled,
+                                  validation_enabled=self.validation_enabled,notify_telegram=self.notify_telegram)
         statuses = {}
         for name,command in commands.items():
             if name in self.adoption_blocked:
@@ -433,6 +459,7 @@ class Supervisor:
             mode='CONTINUOUS_ANALYSIS_ONLY',trading_enabled=False,source_folder=str(self.folder),
             started_at=self.started,supervisor_pid=os.getpid(),services=statuses,reporting=reporting,
             learning_enabled=self.learning_enabled,learning_mode='SHADOW_ONLY' if self.learning_enabled else 'DISABLED',
+            validation_enabled=self.validation_enabled,notifications_enabled=self.notify_telegram,
             instruction='Continuous while this Windows session is running; stop via continuous.stop.request')
         atomic_json(self.root/'continuous_status.json',result)
         return result
@@ -440,6 +467,9 @@ class Supervisor:
     def _stop_path(self,name):
         if name=='quotes':return self.folder/'stop.request'
         if name=='learning':return self.folder/'learning'/'stop.request'
+        if name=='archive':return self.folder/'archive_audit'/'stop.request'
+        if name=='evaluation':return self.folder/'shadow'/'evaluation.stop.request'
+        if name=='operations':return self.folder/'operations'/'stop.request'
         return self.root/name/'stop.request'
 
     def shutdown(self):
@@ -478,6 +508,12 @@ def main(argv=None):
     learning=parser.add_mutually_exclusive_group()
     learning.add_argument('--enable-learning',action='store_true',help='Enable separate SHADOW_ONLY supervised learning')
     learning.add_argument('--disable-learning',action='store_true',help='Disable the separate learner on this startup')
+    validation=parser.add_mutually_exclusive_group()
+    validation.add_argument('--enable-validation',action='store_true')
+    validation.add_argument('--disable-validation',action='store_true')
+    alerts=parser.add_mutually_exclusive_group()
+    alerts.add_argument('--notify-telegram',action='store_true')
+    alerts.add_argument('--quiet-alerts',action='store_true')
     parser.add_argument('--adopt-current',action='store_true',
                         help='Verify and adopt existing quote-only children without restarting them')
     args = parser.parse_args(argv)
@@ -501,13 +537,32 @@ def main(argv=None):
             atomic_json(root/'learning_config.json',dict(schema_version=1,
                 enabled=args.enable_learning,mode='SHADOW_ONLY'))
         enabled=learning_config(root)
+        config=validation_config(root)
+        if args.enable_validation or args.disable_validation or args.notify_telegram or args.quiet_alerts:
+            if args.enable_validation or args.disable_validation:config['enabled']=args.enable_validation
+            if args.notify_telegram or args.quiet_alerts:config['notify_telegram']=args.notify_telegram
+            atomic_json(root/'validation_config.json',dict(schema_version=1,mode='ANALYSIS_ONLY',**config))
+        if config['enabled']:
+            atomic_json(root/'startup_config.json',dict(schema_version=1,mode='ANALYSIS_ONLY',enabled=True,
+                folder=str(folder),har=str(args.har.resolve())))
+        if config['enabled'] or (folder/'shadow').exists():
+            (folder/'shadow').mkdir(parents=True,exist_ok=True)
+            atomic_json(folder/'shadow'/'config.json',dict(schema_version=1,mode='PAPER_ONLY',enabled=config['enabled']))
         # Validate adoption before changing the published session or stop flags.
-        supervisor = Supervisor(args.har,folder,root,adopt_current=args.adopt_current,learning_enabled=enabled)
+        supervisor = Supervisor(args.har,folder,root,adopt_current=args.adopt_current,learning_enabled=enabled,
+            validation_enabled=config['enabled'],notify_telegram=config['notify_telegram'])
         targets=(root/'continuous.stop.request',) if args.adopt_current else (
             root/'continuous.stop.request',folder/'stop.request',root/'telegram'/'stop.request',root/'calendar'/'stop.request',
             folder/'final_report.stop.request')
         if not args.adopt_current and enabled:
             targets=targets+(folder/'learning'/'stop.request',)
+        validation_stops=(folder/'archive_audit'/'stop.request',folder/'shadow'/'evaluation.stop.request',
+                          folder/'operations'/'stop.request')
+        if not args.adopt_current and config['enabled']:
+            targets=targets+validation_stops
+        if not config['enabled']:
+            for target in validation_stops:
+                if target.parent.is_dir():target.write_text('stop\n',encoding='ascii')
         if not enabled and (folder/'learning').is_dir():
             (folder/'learning'/'stop.request').write_text('stop\n',encoding='ascii')
         for target in targets:
@@ -515,7 +570,8 @@ def main(argv=None):
         atomic_json(root/'active_analysis_session.json',dict(mode='CONTINUOUS_DEMO_ANALYTICS',
             folder=str(folder),created_at=datetime.now(timezone.utc).isoformat(),trading_enabled=False,
             max_trades=0,supervisor_pid=os.getpid(),continuous=True,
-            learning_enabled=enabled,learning_mode='SHADOW_ONLY' if enabled else 'DISABLED'))
+            learning_enabled=enabled,learning_mode='SHADOW_ONLY' if enabled else 'DISABLED',
+            validation_enabled=config['enabled']))
         while not supervisor.stop.exists():
             supervisor.tick()
             time.sleep(2)

@@ -228,15 +228,29 @@ class Research:
         if minute == self.last_signal_minute:
             return
         self.last_signal_minute = minute
+        forecasts=[]
         with self.db:
             for asset, quote in latest.items():
                 if not 0 <= now - quote['ts'] <= 5:
                     continue
                 signal = self.signal(asset, now)
                 if signal:
-                    self.db.execute('''INSERT OR IGNORE INTO predictions
+                    cursor=self.db.execute('''INSERT OR IGNORE INTO predictions
                         (asset,model,created,due,entry_ts,entry,direction,model_version,runtime_run_id) VALUES (?,?,?,?,?,?,?,?,?)''',
                         (asset,'sma3_10_frozen',now,now+60,quote['ts'],quote['price'],signal['direction'],self.model_version,self.runtime_run_id))
+                    if cursor.rowcount:
+                        forecasts.append(dict(id=cursor.lastrowid,asset=asset,created=now,due=now+60,
+                            entry_ts=quote['ts'],entry=quote['price'],direction=signal['direction']))
+        if (forecasts and self.model_version is not None
+                and (self.folder/'learning/learning.sqlite3').is_file()
+                and (self.folder/'shadow/config.json').is_file()):
+            try:
+                from .shadow_live import enqueue_capture
+                enqueue_capture(self.folder,forecasts,now)
+            except Exception:
+                # Optional paper telemetry must never roll back a forecast,
+                # interrupt quotes, submit an order or bypass a trading guard.
+                pass
 
     def evaluate(self, now):
         if type(now) not in (int,float) or not math.isfinite(now) or now<0:

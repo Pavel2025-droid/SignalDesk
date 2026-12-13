@@ -147,7 +147,7 @@ try {
     New-Item -ItemType Directory -Path $stage | Out-Null
     # Explicit allowlist. Do not copy a repository, virtual environment, secrets,
     # bytecode caches, legacy_reference, or the installer's own working files.
-    foreach ($name in @('run.py', 'START_WINDOWS.bat', 'requirements.txt', 'SETUP_TELEGRAM.cmd', 'START_TELEGRAM.cmd', 'STOP_TELEGRAM.cmd', 'UPDATE_STATISTICS.cmd')) {
+    foreach ($name in @('run.py', 'START_WINDOWS.bat', 'requirements.txt', 'SETUP_TELEGRAM.cmd', 'START_TELEGRAM.cmd', 'STOP_TELEGRAM.cmd', 'UPDATE_STATISTICS.cmd', 'setup_autostart.ps1')) {
         Copy-Item -LiteralPath (Join-Path $source $name) -Destination (Join-Path $stage $name) -Force -ErrorAction Stop
     }
     # Preserve release identity when installing an exported package.

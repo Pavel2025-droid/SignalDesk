@@ -24,6 +24,7 @@ ROOT_FILES = (
     'UPDATE_STATISTICS.cmd', 'TRADE_STATISTICS_RU.md',
     'VALIDATION_PLAN_RU.md',
     'LEARNING_RU.md',
+    'ARCHIVE_AUDIT_RU.md', 'VALIDATION_OPERATIONS_RU.md', 'setup_autostart.ps1',
 )
 
 # Personal journal snapshots are optional. A fresh source checkout is installable
@@ -55,7 +56,7 @@ def build_release(root: Path, output: Path) -> Path:
         payloads[path.relative_to(root).as_posix()] = path.read_bytes()
     for name in ('INSTALL.cmd', 'install.ps1', 'START_WINDOWS.bat',
                  'SETUP_TELEGRAM.cmd', 'START_TELEGRAM.cmd', 'STOP_TELEGRAM.cmd',
-                 'UPDATE_STATISTICS.cmd'):
+                 'UPDATE_STATISTICS.cmd', 'setup_autostart.ps1'):
         content = payloads[name]
         content.decode('ascii')
         if b'\n' in content.replace(b'\r\n', b''):

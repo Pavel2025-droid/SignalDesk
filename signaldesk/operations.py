@@ -1,0 +1,159 @@
+"""Bounded local operational snapshot and deduplicated optional owner alerts."""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime,timezone
+import hashlib
+import json
+import math
+from pathlib import Path
+import time
+
+from .atomic_status import atomic_json
+from .instance import InstanceLock
+from .telegram_notify import data_folder
+
+MAX_JSON=2_000_000
+STALE_SECONDS={'quotes':60,'telegram':90,'calendar':180,'learning':180,'archive':180,'evaluation':90,'capture':150}
+
+
+def _read(path):
+    try:
+        if path.stat().st_size>MAX_JSON:return dict(state='unavailable',error_code='STATUS_TOO_LARGE')
+        with path.open('rb') as stream:raw=stream.read(MAX_JSON+1)
+        if len(raw)>MAX_JSON:return dict(state='unavailable',error_code='STATUS_TOO_LARGE')
+        value=json.loads(raw)
+        return value if isinstance(value,dict) else dict(state='unavailable',error_code='STATUS_NOT_OBJECT')
+    except (OSError,ValueError):return dict(state='unavailable',error_code='STATUS_NOT_AVAILABLE')
+
+
+def _timestamp(value):
+    try:
+        result=datetime.fromisoformat(value.replace('Z','+00:00')).timestamp()
+        return result if math.isfinite(result) else None
+    except (ValueError,AttributeError,TypeError,OverflowError):return None
+
+
+def snapshot(folder,root=None,now=None):
+    folder=Path(folder).resolve();root=Path(root or data_folder()).resolve()
+    now=time.time() if now is None else now
+    if type(now) not in (int,float) or not math.isfinite(now):raise ValueError('Finite now required')
+    paths={'quotes':folder/'status.json','telegram':root/'telegram/poll_status.json',
+           'calendar':root/'calendar/status.json','learning':folder/'learning/status.json',
+           'archive':folder/'archive_audit/status.json','evaluation':folder/'shadow/evaluation_status.json',
+           'capture':folder/'shadow/capture_status.json'}
+    services={};issues=[]
+    for name,path in paths.items():
+        value=_read(path)
+        stamp=_timestamp(value.get('at_utc'))
+        age=now-stamp if stamp is not None else None
+        state=value.get('state','unavailable')
+        stale=age is None or age< -5 or age>STALE_SECONDS[name]
+        completed=name=='archive' and state in ('completed','complete')
+        unhealthy=(not completed and stale) or state in ('auth_required','failed','unavailable','stopped')
+        services[name]=dict(state=state,at_utc=value.get('at_utc'),age_seconds=age,
+                            stale=stale,healthy=not unhealthy,details=value)
+        if unhealthy:issues.append(dict(code=name.upper()+'_UNHEALTHY',service=name,
+            reason='STATUS_STALE_OR_CLOCK_SKEW' if stale else state))
+    supervisor=_read(root/'continuous_status.json')
+    learning=services.get('learning',{}).get('details',{})
+    replays=learning.get('prospective_replay',[])
+    for model in replays if isinstance(replays,list) else []:
+        if (isinstance(model,dict) and type(model.get('selected_n')) is int and model['selected_n']>=100
+                and type(model.get('selected_unit_ev')) in (int,float) and model['selected_unit_ev']<0):
+            issues.append(dict(code='SHADOW_NEGATIVE_RESULT',service='learning',
+                reason='NEGATIVE_SELECTED_SHADOW_RETURN',model_id=str(model.get('model_id',''))[:128]))
+    return dict(at_utc=datetime.fromtimestamp(now,timezone.utc).isoformat(),state='attention' if issues else 'ok',
+        mode='ANALYSIS_ONLY',trading_enabled=False,services=services,issues=issues,
+        supervisor=supervisor,evaluation=_read(folder/'shadow/metrics.json'),
+        startup=_read(root/'startup_status.json'),task_registration=_read(root/'startup_task.json'))
+
+
+def _event_key(issue):
+    return hashlib.sha256(json.dumps(issue,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+
+def owner_alert(text):
+    from .telegram_setup import default_folder,load_config,load_token
+    from .telegram_notify import TelegramClient
+    config=load_config(default_folder())
+    return TelegramClient(load_token(),timeout=3).call('sendMessage',
+        dict(chat_id=config['chat_id'],text=text,allow_paid_broadcast=False,
+             link_preview_options=dict(is_disabled=True)))
+
+
+def monitor_cycle(folder,root=None,*,now=None,notify=False,sender=None):
+    root=Path(root or data_folder());folder=Path(folder)
+    now=time.time() if now is None else now
+    state_folder=folder/'operations';state_folder.mkdir(parents=True,exist_ok=True)
+    previous=_read(state_folder/'monitor_state.json')
+    started=previous.get('started_at',now)
+    if type(started) not in (int,float) or started>now:started=now
+    old_active=previous.get('active',{})
+    if not isinstance(old_active,dict):old_active={}
+    value=snapshot(folder,root,now)
+    current={};events=previous.get('events',[])
+    last_notice=previous.get('last_notice',{})
+    if not isinstance(last_notice,dict):last_notice={}
+    if not isinstance(events,list):events=[]
+    for issue in value['issues']:
+        key=_event_key(issue)
+        old=old_active.get(key,{})
+        if not isinstance(old,dict):old={}
+        old_count=old.get('count',0)
+        count=(old_count if type(old_count) is int and old_count>=0 else 0)+1
+        item=dict(issue=issue,count=count,delivery=old.get('delivery','NEW'))
+        if count>=2 and now-started>=120 and item['delivery']=='NEW':
+            item['delivery']='LOCAL'
+            event=dict(id=key,at_utc=value['at_utc'],issue=issue,delivery='LOCAL')
+            events.append(event)
+            if notify:
+                prior=last_notice.get(issue['service'],float('-inf'))
+                any_prior=last_notice.get('__any',float('-inf'))
+                if type(prior) not in (int,float):prior=float('-inf')
+                if type(any_prior) not in (int,float):any_prior=float('-inf')
+                if now-prior<600 or now-any_prior<30:
+                    item['delivery']='COOLDOWN';event['delivery']='COOLDOWN';current[key]=item
+                    continue
+                # Persist the intent first. Ambiguous results never auto-replay.
+                item['delivery']='INTENT';event['delivery']='INTENT';current[key]=item
+                last_notice[issue['service']]=now;last_notice['__any']=now
+                atomic_json(state_folder/'monitor_state.json',dict(started_at=started,
+                    active={**old_active,**current},events=events[-1000:],last_notice=last_notice))
+                try:
+                    result=(sender or owner_alert)('SignalDesk: '+issue['service']+' — '+issue['reason']+'. Проверьте панель состояния проекта.')
+                    status='SENT' if isinstance(result,dict) and type(result.get('message_id')) is int else 'UNKNOWN'
+                except Exception:status='UNKNOWN'  # Never include secret-bearing transport exceptions.
+                item['delivery']=status;event['delivery']=status
+        current[key]=item
+    atomic_json(state_folder/'monitor_state.json',dict(started_at=started,active=current,
+        events=events[-1000:],last_notice=last_notice))
+    value['notification_enabled']=bool(notify)
+    value['recent_events']=events[-20:]
+    atomic_json(state_folder/'status.json',value)
+    return value
+
+
+def main(argv=None):
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--folder',type=Path,required=True)
+    p.add_argument('--deadline',type=float)
+    p.add_argument('--notify-telegram',action='store_true')
+    p.add_argument('--once',action='store_true')
+    args=p.parse_args(argv)
+    now=time.time();deadline=args.deadline if args.deadline is not None else now+43200
+    if not math.isfinite(deadline) or not now<deadline<=now+43200:p.error('Bounded twelve-hour deadline required')
+    base=args.folder.resolve()/'operations';base.mkdir(parents=True,exist_ok=True)
+    lock=InstanceLock(base/'worker.lock')
+    if not lock.acquire():return 3
+    try:
+        while time.time()<deadline and not (base/'stop.request').exists():
+            monitor_cycle(args.folder,notify=args.notify_telegram)
+            if args.once:return 0
+            until=time.monotonic()+15
+            while time.monotonic()<until and not (base/'stop.request').exists():time.sleep(.2)
+        return 0
+    finally:lock.close()
+
+
+if __name__=='__main__':raise SystemExit(main())

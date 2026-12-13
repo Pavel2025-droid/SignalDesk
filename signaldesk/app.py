@@ -81,6 +81,7 @@ class App(tk.Tk):
         self.signal = tk.StringVar(value='Загрузите котировки для расчёта.')
         self.analysis_window = None
         self.demo_statistics_window = None
+        self.operations_window = None
         self.candidate = None
         self.pred_id = None
         self._displayed_asset = None
@@ -149,6 +150,8 @@ class App(tk.Tk):
             self._feed.stop()
         if self.analysis_window is not None and self.analysis_window.winfo_exists():
             self.analysis_window.close()
+        operations=self.__dict__.get('operations_window')
+        if operations is not None and operations.winfo_exists():operations.close()
         self.db.close()
         if self.__dict__.get('_instance') is not None:
             self._instance.close()
@@ -187,6 +190,7 @@ class App(tk.Tk):
         self.live_button.pack(side='left')
         ttk.Button(connection, text='Все активы', command=self.open_market).pack(side='left', padx=(8, 0))
         ttk.Button(connection, text='Статистика DEMO', command=self.open_demo_statistics).pack(side='right')
+        ttk.Button(connection, text='Состояние проекта', command=self.open_operations).pack(side='right',padx=8)
         self.live_label = tk.Label(connection, textvariable=self.live_text, bg=BG, fg=MUTED,
                                    font=('Segoe UI', 10), anchor='w', wraplength=660, justify='left')
         self.live_label.pack(side='left', padx=14)
@@ -390,6 +394,13 @@ class App(tk.Tk):
             self.analysis_window = AnalysisWindow(self, self.db, self.selected.get)
         except Exception as exc:
             self._notify_error('SD-UI-001', exc, 'Окно анализа OpenAI')
+
+    def open_operations(self):
+        from .operations_ui import OperationsWindow
+        old=self.operations_window
+        if old is not None and old.winfo_exists():
+            old.lift();return
+        self.operations_window=OperationsWindow(self)
 
     def open_demo_statistics(self):
         """Display the saved server-DEMO snapshot without touching broker/data APIs."""

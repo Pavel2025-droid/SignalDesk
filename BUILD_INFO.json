@@ -1,11 +1,11 @@
 {
-  "version": "2.11.0",
-  "built_at_utc": "2026-12-13T17:08:38.030702+00:00",
+  "version": "2.12.0",
+  "built_at_utc": "2026-12-13T19:20:51.110993+00:00",
   "platform": "Windows 10/11; Python 3.11+ with Tkinter",
   "format": "Git source snapshot",
   "file_manifest": "MANIFEST.sha256; tracked files except manifest itself",
-  "verification_record": "TEST_RESULTS.md; Windows Python 3.13.17; 1006 tests OK",
-  "integration_base": "1932d879356d89a29d7856f9de0fac1e9c708e62",
-  "tests_passed": 1006,
-  "test_seconds": 46.642
+  "verification_record": "TEST_RESULTS.md; Windows Python 3.13.17; 1087 tests OK",
+  "integration_base": "7f7bc6133d2417c292b47a71f75761e0f01637b7",
+  "tests_passed": 1087,
+  "test_seconds": 81.597
 }
