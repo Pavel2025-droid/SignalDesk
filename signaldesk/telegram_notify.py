@@ -7,6 +7,7 @@ resent automatically: Telegram sendMessage has no idempotency key.
 from __future__ import annotations
 
 import argparse
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -27,6 +28,8 @@ MODEL = 'sma3_10_frozen'
 MAX_AGE = 5.0
 MAX_MESSAGE = 3500
 MAX_RESPONSE = 1_000_000
+SOURCE_POLL_SECONDS = 5.0
+_SOURCE_POLL = ContextVar('telegram_source_poll', default=None)
 METHODS = frozenset(('getMe', 'getWebhookInfo', 'getUpdates', 'sendMessage'))
 CURRENCIES = frozenset(('USD', 'EUR', 'GBP', 'JPY', 'CHF', 'CAD', 'AUD', 'NZD',
     'CNH', 'CNY', 'HKD', 'SGD', 'NOK', 'SEK', 'DKK', 'PLN', 'CZK', 'HUF',
@@ -42,6 +45,105 @@ class TelegramError(RuntimeError):
         self.code = code
         self.retry_after = retry_after
         self.uncertain = uncertain
+
+
+class _SourcePollCancelled(RuntimeError):
+    """Local cancellation, deliberately outside validators' SQLite fallback."""
+
+
+class _SourcePollBudget:
+    def __init__(self, seconds, stop, monotonic):
+        self.monotonic, self.stop = monotonic, Path(stop)
+        self.started = monotonic()
+        self.deadline = self.started + seconds
+        self.next_stop_check = self.started
+        self.reason = None
+        self.acknowledging = False
+        self.acknowledged_messages = 0
+
+    def cancelled(self, *, force=False):
+        # An HTTP request already made must finish its existing ledger/receipt
+        # bookkeeping. Cancellation resumes before the next heavy stage/send.
+        if self.acknowledging:
+            return False
+        now = self.monotonic()
+        if self.reason is None and (force or now >= self.next_stop_check):
+            self.next_stop_check = now + .05
+            if self.stop.exists():
+                self.reason = 'SOURCE_POLL_STOP_REQUESTED'
+        if self.reason is None and now >= self.deadline:
+            self.reason = 'SOURCE_POLL_BUDGET_EXCEEDED'
+        return self.reason is not None
+
+    def check(self, *, resume=False):
+        if resume:
+            self.acknowledging = False
+        if self.cancelled(force=True):
+            raise _SourcePollCancelled(self.reason)
+
+
+class _PollSourceCursor(sqlite3.Cursor):
+    def _checked(self, method, *args, **kwargs):
+        budget = self.connection._poll_budget
+        if budget is not None:
+            budget.check()
+        try:
+            result = getattr(super(), method)(*args, **kwargs)
+        except sqlite3.Error:
+            if budget is not None:
+                budget.check()  # Never turn an interrupted query into partial diagnostics.
+            raise
+        if budget is not None:
+            budget.check()
+        return result
+
+    def execute(self, *args, **kwargs):
+        return self._checked('execute', *args, **kwargs)
+
+    def fetchone(self):
+        return self._checked('fetchone')
+
+    def fetchall(self):
+        return self._checked('fetchall')
+
+    def fetchmany(self, *args, **kwargs):
+        return self._checked('fetchmany', *args, **kwargs)
+
+    def __next__(self):
+        return self._checked('__next__')
+
+
+class _PollSourceConnection(sqlite3.Connection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._poll_budget = _SOURCE_POLL.get()
+        if self._poll_budget is not None:
+            self.set_progress_handler(lambda: int(self._poll_budget.cancelled()), 1000)
+
+    def cursor(self, factory=_PollSourceCursor):
+        return super().cursor(factory)
+
+    def execute(self, *args, **kwargs):
+        return self.cursor().execute(*args, **kwargs)
+
+
+class _PollClientGuard:
+    """Only a pre-request cancellation gate; HTTP/ack semantics stay delegated."""
+    def __init__(self, client, budget):
+        self.client, self.budget = client, budget
+
+    def call(self, method, payload=None):
+        # A cached dispatcher/client reference must use the current poll's
+        # context, not a budget retained from an earlier completed pass.
+        budget = _SOURCE_POLL.get() or self.budget
+        budget.check(resume=True)
+        try:
+            result = self.client.call(method, payload)
+            if method == 'sendMessage' and isinstance(result, dict) and type(result.get('message_id')) is int:
+                budget.acknowledged_messages += 1
+            return result
+        finally:
+            budget.acknowledging = True
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -127,7 +229,7 @@ def resolve_source(folder=None):
 
 def open_source(path):
     path = Path(path).resolve()
-    db = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=2)
+    db = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=2, factory=_PollSourceConnection)
     try:
         db.execute('PRAGMA query_only=ON')
         required = {
@@ -427,7 +529,10 @@ class DeliveryStore:
 
 class Notifier:
     def __init__(self, client, chat_id, store, clock=time.time, sleeper=time.sleep,
-                 policy=None, control_client=None, multi_pair=False, require_validation=False):
+                 policy=None, control_client=None, multi_pair=False, require_validation=False,
+                 source_poll_seconds=SOURCE_POLL_SECONDS, stop_path=None, poll_monotonic=None):
+        if type(source_poll_seconds) not in (int, float) or not math.isfinite(source_poll_seconds) or not 0 < source_poll_seconds <= 10:
+            raise ValueError('Source poll budget must be positive and at most ten seconds')
         self.client, self.chat_id, self.store = client, chat_id, store
         self.clock, self.sleep = clock, sleeper
         self.next_send = 0
@@ -437,14 +542,20 @@ class Notifier:
         self._multi_dispatcher = None
         self.require_validation = require_validation
         self.decision_gate = None
+        self.source_poll_seconds = source_poll_seconds
+        self.stop_path = Path(stop_path) if stop_path is not None else store.folder / 'stop.request'
+        self.poll_monotonic = poll_monotonic or time.monotonic
+        self.last_poll_status = dict(state='idle', error_code=None)
         if require_validation:
             from .signal_receipts import DecisionGate
             self.decision_gate = DecisionGate(store.db)
 
             def qualify(db, item, now):
                 from .signal_receipts import RULE_VERSION
+                self._poll_check()
                 evidence = self.decision_gate.validate_asset(db,item['asset'],now,item['payout'],
                     self.policy.state.get('source_key'))
+                self._poll_check()
                 if evidence.get('eligible') is not True:
                     return None
                 return dict(model_version=RULE_VERSION,wins=evidence['wins'],n=evidence['n'],
@@ -454,12 +565,19 @@ class Notifier:
             if policy is not None:
                 policy.candidate_validator = qualify
 
+    def _poll_check(self, *, resume=False):
+        budget = _SOURCE_POLL.get()
+        if budget is not None:
+            budget.check(resume=resume)
+
     def refresh_policy(self, db, source, now):
+        self._poll_check(resume=True)
         if self.policy is None:
             return []
         db.execute('BEGIN')
         try:
             notices = self.policy.refresh(db, source, now)
+            self._poll_check()
             from .signal_selection import Notice, plan_direction
             return [Notice(n.id, n.kind, n.text,
                     dict(n.payload, immediate=self.policy.count_mode,
@@ -469,6 +587,7 @@ class Notifier:
             db.rollback()
 
     def dispatch_notices(self, notices):
+        self._poll_check(resume=True)
         if not notices or self.clock() < self.next_send:
             return
         ready = self.store.claim_notices(notices, self.clock(), self.policy)
@@ -483,6 +602,7 @@ class Notifier:
         if chunk:
             chunks.append(chunk)
         for chunk in chunks:
+            self._poll_check(resume=True)
             wait = self.next_send - self.clock()
             if wait > 0:
                 self.sleep(wait)
@@ -507,6 +627,43 @@ class Notifier:
                 self.policy.confirm_notice(notice.id, sent_at)
 
     def poll(self, path):
+        budget = _SourcePollBudget(self.source_poll_seconds, self.stop_path, self.poll_monotonic)
+        token = _SOURCE_POLL.set(budget)
+        client, control = self.client, self.control_client
+        self.client = _PollClientGuard(client, budget)
+        self.control_client = _PollClientGuard(control, budget)
+        self.last_poll_status = dict(state='polling', error_code=None)
+        try:
+            budget.check()
+            result = self._poll(path)
+            self.last_poll_status = dict(state='ready', error_code=None)
+            return result
+        except (_SourcePollCancelled, sqlite3.Error):
+            if budget.reason is None:
+                raise
+            self.last_poll_status = dict(state='unavailable', error_code=budget.reason)
+            # Discard partial derived caches. Durable intents/acknowledgments
+            # remain untouched and keep their original no-replay semantics.
+            if self.policy is not None:
+                self.policy._ranking_cache = None
+                try:
+                    row = self.store.db.execute('SELECT payload FROM selection_state WHERE id=1').fetchone()
+                    if row is not None:
+                        self.policy.state = json.loads(row[0])
+                except (sqlite3.Error, ValueError, TypeError):
+                    pass
+            if self.decision_gate is not None:
+                self.decision_gate.cache.clear()
+            return 0
+        finally:
+            self.last_poll_status.update(at_utc=datetime.now(timezone.utc).isoformat(),
+                elapsed_seconds=max(0, self.poll_monotonic()-budget.started),
+                budget_seconds=self.source_poll_seconds, read_only_source=True,
+                acknowledged_messages=budget.acknowledged_messages)
+            self.client, self.control_client = client, control
+            _SOURCE_POLL.reset(token)
+
+    def _poll(self, path):
         if self.multi_pair:
             if self._multi_dispatcher is None:
                 from .multi_notifications import MultiDispatcher
@@ -529,6 +686,7 @@ class Notifier:
             claims = self.store.claim(source, high, batches, self.clock())
             sent = 0
             for (batch, text), key in zip(batches, claims):
+                self._poll_check(resume=True)
                 if key is None:
                     continue
                 wait = self.next_send - self.clock()
@@ -680,9 +838,12 @@ def main(argv=None):
             # Following the pointer supports the next explicitly started session.
             path = resolve_source(args.folder)
             count = notifier.poll(path)
+            from .atomic_status import atomic_json
+            atomic_json(folder / 'poll_status.json', notifier.last_poll_status)
             if count:
                 print(f'Отправлено сигналов: {count}.')
-            if time.monotonic() - last_status >= 10:
+            available = notifier.last_poll_status['state'] != 'unavailable'
+            if available and time.monotonic() - last_status >= 10:
                 snapshot = policy.snapshot(time.time())
                 snapshot['at_utc'] = datetime.now(timezone.utc).isoformat()
                 temporary = folder / 'selection_status.tmp'
@@ -691,7 +852,9 @@ def main(argv=None):
                 last_status = time.monotonic()
             if args.once:
                 break
-            time.sleep(0.5)
+            retry_until = time.monotonic() + (0.5 if available else 5)
+            while not stop.exists() and time.monotonic() < min(retry_until, deadline):
+                time.sleep(max(0, min(.2, retry_until-time.monotonic())))
         return 0
     except SetupError:
         print('Telegram ещё не настроен. Запустите SETUP_TELEGRAM.cmd.')
