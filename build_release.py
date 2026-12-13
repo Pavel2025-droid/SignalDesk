@@ -23,6 +23,7 @@ ROOT_FILES = (
     'LABEL_AUDIT_RU.md',
     'UPDATE_STATISTICS.cmd', 'TRADE_STATISTICS_RU.md',
     'VALIDATION_PLAN_RU.md',
+    'LEARNING_RU.md',
 )
 
 # Personal journal snapshots are optional. A fresh source checkout is installable

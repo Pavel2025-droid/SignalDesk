@@ -77,7 +77,8 @@ def identity_matches(info, name, started, har, folder, python):
         position=args.index(flag)
         return args[position+1] if position+1<len(args) else None
     if option('-m')!={'quotes':'signaldesk.night','telegram':'signaldesk.telegram_notify',
-                     'calendar':'signaldesk.calendar_worker','report':'signaldesk.final_report_worker'}[name]:
+                     'calendar':'signaldesk.calendar_worker','report':'signaldesk.final_report_worker',
+                     'learning':'signaldesk.learning_worker'}[name]:
         return False
     source=option('--source' if name=='calendar' else '--folder')
     if source is None or Path(source).resolve()!=Path(folder).resolve():
@@ -145,12 +146,14 @@ class WindowsProcess:
             self.api.CloseHandle(self.handle);self.handle=None
 
 
-def child_commands(har, folder, now, *, python=None, segment_seconds=43200):
+def child_commands(har, folder, now, *, python=None, segment_seconds=43200, learning_enabled=False):
     if type(segment_seconds) is not int or not 60<=segment_seconds<=43200:
         raise ValueError('Research segments must last between one minute and twelve hours')
     prefix = [python or sys.executable,'-u','-B','-X','utf8','-E','-s','-m']
     deadline = now+segment_seconds
-    return {
+    if type(learning_enabled) is not bool:
+        raise ValueError('learning_enabled must be boolean')
+    commands = {
         'quotes':prefix+['signaldesk.night','--har',str(har),'--folder',str(folder),
             '--deadline',str(deadline),'--max-trades','0','--min-payout','92','--defer-final-report'],
         'telegram':prefix+['signaldesk.telegram_notify','--folder',str(folder),
@@ -158,11 +161,33 @@ def child_commands(har, folder, now, *, python=None, segment_seconds=43200):
         'calendar':prefix+['signaldesk.calendar_worker','--source',str(folder),
             '--deadline',str(deadline)],
     }
+    if learning_enabled:
+        commands['learning']=prefix+['signaldesk.learning_worker','--folder',str(folder),
+            '--batch-size','512','--deadline',str(deadline)]
+    return commands
+
+
+def learning_config(root):
+    path=Path(root)/'learning_config.json'
+    try:
+        if path.stat().st_size>4096:
+            raise ValueError('Learning configuration is too large')
+        value=json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return False
+    if (not isinstance(value,dict) or type(value.get('schema_version')) is not int or value.get('schema_version')!=1
+            or type(value.get('enabled')) is not bool or value.get('mode')!='SHADOW_ONLY'):
+        raise ValueError('Learning configuration must specify SHADOW_ONLY and a boolean enabled')
+    return value['enabled']
 
 
 class Supervisor:
     def __init__(self, har, folder, root, *, popen=None, clock=None,adopt_current=False,
-                 inspector=None,adopter=None):
+                 inspector=None,adopter=None,learning_enabled=False):
+        if type(learning_enabled) is not bool:
+            raise ValueError('learning_enabled must be boolean')
+        self.learning_enabled=learning_enabled
+        self.service_names=('quotes','telegram','calendar')+(('learning',) if learning_enabled else ())
         self.har,self.folder,self.root = Path(har).resolve(),Path(folder).resolve(),Path(root).resolve()
         self.popen,self.clock = popen or subprocess.Popen,clock or time.time
         self.children = {}
@@ -197,14 +222,14 @@ class Supervisor:
             services=saved['services']
             if not isinstance(services,dict) or any(
                     not isinstance(services.get(name,{}),dict)
-                    for name in ('quotes','telegram','calendar')):
+                    for name in self.service_names):
                 raise ValueError()
         except (OSError,ValueError,TypeError,KeyError,AttributeError):
             raise ValueError('No matching continuous analysis state to adopt') from None
         old_start=saved.get('started_at')
         if type(old_start) in (int,float) and math.isfinite(old_start) and old_start<=self.started:
             self.started=old_start
-        for name in ('quotes','telegram','calendar'):
+        for name in self.service_names:
             record=services.get(name,{})
             if name=='quotes' and record.get('state')=='auth_required':
                 self.auth_fingerprint=record.get('auth_har_fingerprint')
@@ -330,7 +355,8 @@ class Supervisor:
 
     def tick(self):
         now = self.clock()
-        commands = child_commands(self.har,self.folder,now,segment_seconds=self.segment)
+        commands = child_commands(self.har,self.folder,now,segment_seconds=self.segment,
+                                  learning_enabled=self.learning_enabled)
         statuses = {}
         for name,command in commands.items():
             if name in self.adoption_blocked:
@@ -370,8 +396,7 @@ class Supervisor:
                 self.auth_fingerprint=None
                 if state:
                     state['retry_at']=now
-            flag = (self.folder/'stop.request' if name=='quotes' else self.root/'telegram'/'stop.request'
-                    if name=='telegram' else self.root/'calendar'/'stop.request')
+            flag = self._stop_path(name)
             if flag.exists():
                 statuses[name] = dict(state='paused_by_stop_request')
                 continue
@@ -407,18 +432,24 @@ class Supervisor:
         result = dict(at_utc=datetime.fromtimestamp(now,timezone.utc).isoformat(),
             mode='CONTINUOUS_ANALYSIS_ONLY',trading_enabled=False,source_folder=str(self.folder),
             started_at=self.started,supervisor_pid=os.getpid(),services=statuses,reporting=reporting,
+            learning_enabled=self.learning_enabled,learning_mode='SHADOW_ONLY' if self.learning_enabled else 'DISABLED',
             instruction='Continuous while this Windows session is running; stop via continuous.stop.request')
         atomic_json(self.root/'continuous_status.json',result)
         return result
+
+    def _stop_path(self,name):
+        if name=='quotes':return self.folder/'stop.request'
+        if name=='learning':return self.folder/'learning'/'stop.request'
+        return self.root/name/'stop.request'
 
     def shutdown(self):
         if self.report_child is not None:
             from .final_report_worker import STOP
             (self.folder/STOP).write_text('stop\n',encoding='ascii')
         for name in self.children:
-            target = self.folder if name=='quotes' else self.root/('telegram' if name=='telegram' else 'calendar')
-            target.mkdir(parents=True,exist_ok=True)
-            (target/'stop.request').write_text('stop\n',encoding='ascii')
+            target=self._stop_path(name)
+            target.parent.mkdir(parents=True,exist_ok=True)
+            target.write_text('stop\n',encoding='ascii')
         end = time.monotonic()+20
         for child in self.children.values():
             if child.get('process') is None:
@@ -444,6 +475,9 @@ def main(argv=None):
     parser.add_argument('--har',type=Path)
     parser.add_argument('--folder',type=Path)
     parser.add_argument('--stop',action='store_true')
+    learning=parser.add_mutually_exclusive_group()
+    learning.add_argument('--enable-learning',action='store_true',help='Enable separate SHADOW_ONLY supervised learning')
+    learning.add_argument('--disable-learning',action='store_true',help='Disable the separate learner on this startup')
     parser.add_argument('--adopt-current',action='store_true',
                         help='Verify and adopt existing quote-only children without restarting them')
     args = parser.parse_args(argv)
@@ -463,16 +497,25 @@ def main(argv=None):
     try:
         folder = (args.folder or root/'analysis'/datetime.now().strftime('continuous_%Y%m%d_%H%M%S')).resolve()
         folder.mkdir(parents=True,exist_ok=True)
+        if args.enable_learning or args.disable_learning:
+            atomic_json(root/'learning_config.json',dict(schema_version=1,
+                enabled=args.enable_learning,mode='SHADOW_ONLY'))
+        enabled=learning_config(root)
         # Validate adoption before changing the published session or stop flags.
-        supervisor = Supervisor(args.har,folder,root,adopt_current=args.adopt_current)
+        supervisor = Supervisor(args.har,folder,root,adopt_current=args.adopt_current,learning_enabled=enabled)
         targets=(root/'continuous.stop.request',) if args.adopt_current else (
             root/'continuous.stop.request',folder/'stop.request',root/'telegram'/'stop.request',root/'calendar'/'stop.request',
             folder/'final_report.stop.request')
+        if not args.adopt_current and enabled:
+            targets=targets+(folder/'learning'/'stop.request',)
+        if not enabled and (folder/'learning').is_dir():
+            (folder/'learning'/'stop.request').write_text('stop\n',encoding='ascii')
         for target in targets:
             target.unlink(missing_ok=True)
         atomic_json(root/'active_analysis_session.json',dict(mode='CONTINUOUS_DEMO_ANALYTICS',
             folder=str(folder),created_at=datetime.now(timezone.utc).isoformat(),trading_enabled=False,
-            max_trades=0,supervisor_pid=os.getpid(),continuous=True))
+            max_trades=0,supervisor_pid=os.getpid(),continuous=True,
+            learning_enabled=enabled,learning_mode='SHADOW_ONLY' if enabled else 'DISABLED'))
         while not supervisor.stop.exists():
             supervisor.tick()
             time.sleep(2)
