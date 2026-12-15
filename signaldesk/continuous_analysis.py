@@ -63,7 +63,7 @@ def windows_argv(command_line):
         release(ctypes.cast(args,ctypes.c_void_p))
 
 
-def identity_matches(info, name, started, har, folder, python):
+def identity_matches(info, name, started, har, folder, python, root=None):
     """Require exact source/module/executable and a non-reused creation time."""
     if (type(started) not in (int,float) or not math.isfinite(started) or
             type(info.get('created_ts')) not in (int,float) or
@@ -79,11 +79,16 @@ def identity_matches(info, name, started, har, folder, python):
     if option('-m')!={'quotes':'signaldesk.night','telegram':'signaldesk.telegram_notify',
                      'calendar':'signaldesk.calendar_worker','report':'signaldesk.final_report_worker',
                      'learning':'signaldesk.learning_worker','archive':'signaldesk.archive_audit',
-                     'evaluation':'signaldesk.shadow_evaluation','operations':'signaldesk.operations'}[name]:
+                     'evaluation':'signaldesk.shadow_evaluation','operations':'signaldesk.operations',
+                     'telegram_analytics':'signaldesk.telegram_analytics','strategies':'signaldesk.strategy_lab',
+                     'control':'signaldesk.telegram_control'}[name]:
         return False
     source=option('--source' if name=='calendar' else '--folder')
     if source is None or Path(source).resolve()!=Path(folder).resolve():
         return False
+    if name in ('telegram_analytics','control') and root is not None:
+        value=option('--root')
+        if value is None or Path(value).resolve()!=Path(root).resolve():return False
     if any(flag in args for flag in ('--allow-demo-orders','--progressive','--reset-risk','--restart-progression','--stop')):
         return False
     if name=='quotes':
@@ -148,7 +153,7 @@ class WindowsProcess:
 
 
 def child_commands(har, folder, now, *, python=None, segment_seconds=43200, learning_enabled=False,
-                   validation_enabled=False,notify_telegram=False):
+                   validation_enabled=False,notify_telegram=False,root=None):
     if type(segment_seconds) is not int or not 60<=segment_seconds<=43200:
         raise ValueError('Research segments must last between one minute and twelve hours')
     prefix = [python or sys.executable,'-u','-B','-X','utf8','-E','-s','-m']
@@ -167,6 +172,13 @@ def child_commands(har, folder, now, *, python=None, segment_seconds=43200, lear
         commands['learning']=prefix+['signaldesk.learning_worker','--folder',str(folder),
             '--batch-size','512','--deadline',str(deadline)]
     if validation_enabled:
+        root_args=['--root',str(root)] if root is not None else []
+        commands['telegram_analytics']=prefix+['signaldesk.telegram_analytics','--folder',str(folder),
+            '--deadline',str(deadline)]+root_args
+        commands['strategies']=prefix+['signaldesk.strategy_lab','--folder',str(folder),
+            '--deadline',str(deadline)]
+        commands['control']=prefix+['signaldesk.telegram_control','--folder',str(folder),
+            '--deadline',str(deadline)]+root_args
         commands['archive']=prefix+['signaldesk.archive_audit','--folder',str(folder),
             '--batch-size','512','--deadline',str(deadline)]
         commands['evaluation']=prefix+['signaldesk.shadow_evaluation','--folder',str(folder),
@@ -212,7 +224,8 @@ class Supervisor:
         self.learning_enabled=learning_enabled
         self.validation_enabled,self.notify_telegram=validation_enabled,notify_telegram
         self.service_names=(('quotes','telegram','calendar')+(('learning',) if learning_enabled else ())
-                            +(('archive','evaluation','operations') if validation_enabled else ()))
+                            +(('telegram_analytics','strategies','control','archive','evaluation','operations')
+                              if validation_enabled else ()))
         self.har,self.folder,self.root = Path(har).resolve(),Path(folder).resolve(),Path(root).resolve()
         self.popen,self.clock = popen or subprocess.Popen,clock or time.time
         self.children = {}
@@ -273,7 +286,7 @@ class Supervisor:
                     raise ValueError()
                 info=self.inspector(pid)
                 if info.get('pid')!=pid or not identity_matches(info,name,record.get('started_at'),
-                        self.har,self.folder,sys.executable):
+                        self.har,self.folder,sys.executable,root=self.root):
                     raise ValueError()
                 process=self.adopter(pid,info['created_ts'])
                 self.children[name]=dict(process=process,started=record['started_at'],stdout=io.BytesIO(),
@@ -382,7 +395,8 @@ class Supervisor:
         now = self.clock()
         commands = child_commands(self.har,self.folder,now,segment_seconds=self.segment,
                                   learning_enabled=self.learning_enabled,
-                                  validation_enabled=self.validation_enabled,notify_telegram=self.notify_telegram)
+                                  validation_enabled=self.validation_enabled,notify_telegram=self.notify_telegram,
+                                  root=self.root)
         statuses = {}
         for name,command in commands.items():
             if name in self.adoption_blocked:
@@ -470,6 +484,9 @@ class Supervisor:
         if name=='archive':return self.folder/'archive_audit'/'stop.request'
         if name=='evaluation':return self.folder/'shadow'/'evaluation.stop.request'
         if name=='operations':return self.folder/'operations'/'stop.request'
+        if name=='telegram_analytics':return self.folder/'telegram_analytics'/'stop.request'
+        if name=='strategies':return self.folder/'strategy_lab'/'stop.request'
+        if name=='control':return self.root/'telegram'/'control.stop.request'
         return self.root/name/'stop.request'
 
     def shutdown(self):
@@ -557,7 +574,8 @@ def main(argv=None):
         if not args.adopt_current and enabled:
             targets=targets+(folder/'learning'/'stop.request',)
         validation_stops=(folder/'archive_audit'/'stop.request',folder/'shadow'/'evaluation.stop.request',
-                          folder/'operations'/'stop.request')
+                          folder/'operations'/'stop.request',folder/'telegram_analytics'/'stop.request',
+                          folder/'strategy_lab'/'stop.request',root/'telegram'/'control.stop.request')
         if not args.adopt_current and config['enabled']:
             targets=targets+validation_stops
         if not config['enabled']:

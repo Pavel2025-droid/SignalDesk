@@ -424,11 +424,22 @@ class DeliveryStore:
         if self.folder == source.parent or source.is_relative_to(self.folder):
             raise ValueError('Журнал Telegram должен быть отдельно от исходной базы.')
         self.folder.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.folder / 'delivery.sqlite3', timeout=2)
+        ledger = self.folder / 'delivery.sqlite3'
+        if ledger.is_symlink() or (ledger.exists() and
+                (ledger.stat().st_nlink > 1 or (source.exists() and ledger.samefile(source)))):
+            raise ValueError('Журнал Telegram не должен быть ссылкой на другую базу.')
+        self.db = sqlite3.connect(ledger, timeout=2)
+        # The independent delivery auditor holds a read snapshot while checking
+        # source quotes. Its reads must not block durable notification intents.
+        if self.db.execute('PRAGMA journal_mode=WAL').fetchone()[0].lower()!='wal':
+            self.db.close()
+            raise ValueError('The delivery ledger requires WAL for concurrent analytics')
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS cursors(source TEXT PRIMARY KEY,last_id INTEGER NOT NULL,fingerprint TEXT);
             CREATE TABLE IF NOT EXISTS deliveries(batch TEXT PRIMARY KEY,source TEXT,ids TEXT,
                 created REAL,status TEXT,message_id INTEGER,code TEXT);
+            CREATE TABLE IF NOT EXISTS delivery_timings(batch TEXT PRIMARY KEY,
+                request_at REAL,acknowledged_at REAL,http_seconds REAL,status TEXT);
             UPDATE deliveries SET status='UNKNOWN',code='INTERRUPTED_SEND' WHERE status='SENDING';
             CREATE TABLE IF NOT EXISTS notice_dispatch(id TEXT PRIMARY KEY,status TEXT,
                 claimed REAL,sent_at REAL,retry_at REAL,message_id INTEGER,code TEXT);
@@ -483,6 +494,17 @@ class DeliveryStore:
             self.db.execute('UPDATE deliveries SET status=?,code=?,message_id=? WHERE batch=?',
                             (status, code, message_id, key))
 
+    def timing(self, key, request_at, acknowledged_at, http_seconds, status):
+        # A monotonic HTTP duration is distinct from wall-clock formation lag.
+        if (status not in ('SENT', 'UNKNOWN', 'REJECTED') or
+                not all(_number(v) for v in (request_at, acknowledged_at, http_seconds)) or
+                request_at < 0 or acknowledged_at < 0 or http_seconds < 0):
+            raise ValueError('Valid delivery timing required')
+        with self.db:
+            self.db.execute('INSERT OR IGNORE INTO delivery_timings SELECT ?,?,?,?,? '
+                'WHERE EXISTS (SELECT 1 FROM deliveries WHERE batch=?)',
+                (key, request_at, acknowledged_at, http_seconds, status, key))
+
     def close(self):
         self.db.close()
 
@@ -530,7 +552,8 @@ class DeliveryStore:
 class Notifier:
     def __init__(self, client, chat_id, store, clock=time.time, sleeper=time.sleep,
                  policy=None, control_client=None, multi_pair=False, require_validation=False,
-                 source_poll_seconds=SOURCE_POLL_SECONDS, stop_path=None, poll_monotonic=None):
+                 source_poll_seconds=SOURCE_POLL_SECONDS, stop_path=None, poll_monotonic=None,
+                 notification_guard=None, http_monotonic=None):
         if type(source_poll_seconds) not in (int, float) or not math.isfinite(source_poll_seconds) or not 0 < source_poll_seconds <= 10:
             raise ValueError('Source poll budget must be positive and at most ten seconds')
         self.client, self.chat_id, self.store = client, chat_id, store
@@ -541,6 +564,13 @@ class Notifier:
         self.multi_pair = multi_pair
         self._multi_dispatcher = None
         self.require_validation = require_validation
+        if notification_guard is None and require_validation:
+            from .notification_guard import NotificationGuard
+            notification_guard = NotificationGuard(store.folder.parent)
+        self.notification_guard = notification_guard
+        self.http_monotonic = http_monotonic or time.monotonic
+        self.last_notification_guard = {}
+        self._current_source_path = None
         self.decision_gate = None
         self.source_poll_seconds = source_poll_seconds
         self.stop_path = Path(stop_path) if stop_path is not None else store.folder / 'stop.request'
@@ -590,6 +620,14 @@ class Notifier:
         self._poll_check(resume=True)
         if not notices or self.clock() < self.next_send:
             return
+        if self.notification_guard is not None and self.notification_guard.manual(self.clock())['paused']:
+            return
+        if self.notification_guard is not None:
+            plans=[n.payload.get('asset') for n in notices if n.kind=='planned']
+            verdicts=(self.notification_decisions(self._current_source_path, plans, self.clock())
+                      if self._current_source_path is not None else {})
+            notices=[n for n in notices if n.kind!='planned' or verdicts.get(n.payload.get('asset'),{}).get('eligible')]
+            if not notices:return
         ready = self.store.claim_notices(notices, self.clock(), self.policy)
         # Three short plans fit together; bounding also covers a stop+replacement.
         chunks, chunk, size = [], [], 0
@@ -606,11 +644,23 @@ class Notifier:
             wait = self.next_send - self.clock()
             if wait > 0:
                 self.sleep(wait)
+            if self.notification_guard is not None and self.notification_guard.manual(self.clock())['paused']:
+                self.store.mark_notices(chunk, 'RETRY', retry_at=self.clock()+5,
+                    code='NOTIFICATIONS_MANUALLY_PAUSED')
+                return
+            if self.notification_guard is not None:
+                plans=[n.payload.get('asset') for n in chunk if n.kind=='planned']
+                verdicts=(self.notification_decisions(self._current_source_path, plans, self.clock())
+                          if self._current_source_path is not None else {})
+                if any(not verdicts.get(a,{}).get('eligible') for a in plans):
+                    self.store.mark_notices(chunk,'RETRY',retry_at=self.clock()+5,
+                        code='DELIVERED_ANALYTICS_PAUSED')
+                    return
             try:
                 result = self.control_client.call('sendMessage', {
                     'chat_id': self.chat_id, 'text': '\n\n'.join(notice_text(n, self.clock()) for n in chunk),
                     'allow_paid_broadcast': False, 'link_preview_options': {'is_disabled': True}})
-                if not isinstance(result, dict) or type(result.get('message_id')) is not int:
+                if not isinstance(result, dict) or type(result.get('message_id')) is not int or result['message_id'] <= 0:
                     raise TelegramError('TELEGRAM_NOTICE_RESPONSE_INVALID', uncertain=True)
             except TelegramError as error:
                 retry = error.code == 'TELEGRAM_HTTP_429' and not error.uncertain
@@ -626,7 +676,14 @@ class Notifier:
             for notice in chunk:
                 self.policy.confirm_notice(notice.id, sent_at)
 
+    def notification_decisions(self, path, assets, now):
+        if self.notification_guard is None:
+            return {a: dict(eligible=True, reason_codes=[]) for a in assets}
+        self.last_notification_guard = self.notification_guard.evaluate(path, assets, now)
+        return self.last_notification_guard
+
     def poll(self, path):
+        self._current_source_path = Path(path).resolve()
         budget = _SourcePollBudget(self.source_poll_seconds, self.stop_path, self.poll_monotonic)
         token = _SOURCE_POLL.set(budget)
         client, control = self.client, self.control_client
@@ -660,6 +717,7 @@ class Notifier:
                 elapsed_seconds=max(0, self.poll_monotonic()-budget.started),
                 budget_seconds=self.source_poll_seconds, read_only_source=True,
                 acknowledged_messages=budget.acknowledged_messages)
+            self.last_poll_status['notification_guard'] = self.last_notification_guard
             self.client, self.control_client = client, control
             _SOURCE_POLL.reset(token)
 
@@ -682,6 +740,8 @@ class Notifier:
             if active is not None:
                 signals = [s for s in signals if s.created >= active[s.asset]['activation_at']]
             db.rollback()
+            allowed = self.notification_decisions(path, [s.asset for s in signals], self.clock())
+            signals = [s for s in signals if allowed.get(s.asset, {}).get('eligible')]
             batches = list(message_batches(signals, self.clock()))
             claims = self.store.claim(source, high, batches, self.clock())
             sent = 0
@@ -749,26 +809,36 @@ class Notifier:
                         continue
                     self.store.trim_claim(key, batch)
                 request_at = self.clock()
+                allowed = self.notification_decisions(path, [s.asset for s in batch], request_at)
+                if any(not allowed.get(s.asset, {}).get('eligible') for s in batch):
+                    self.store.mark(key, 'SKIPPED', 'NOTIFICATION_PAUSED_BEFORE_REQUEST')
+                    continue
                 if self.policy and (int(request_at // 60) != int(reserve_at // 60) or
                                     any(not self.policy.signal_allowed(s.asset, request_at) for s in batch) or
                                     any(not 0 <= request_at-s.created <= MAX_AGE for s in batch)):
                     self.store.mark(key, 'SKIPPED', 'MINUTE_CHANGED_OR_STALE_BEFORE_REQUEST')
                     continue
                 self.next_send = request_at + 1.1  # One private chat, no paid broadcasts.
+                http_started = self.http_monotonic()
                 try:
                     result = self.client.call('sendMessage', {
                         'chat_id': self.chat_id, 'text': text, 'allow_paid_broadcast': False,
                         'link_preview_options': {'is_disabled': True},
                     })
-                    if not isinstance(result, dict) or type(result.get('message_id')) is not int:
+                    if not isinstance(result, dict) or type(result.get('message_id')) is not int or result['message_id'] <= 0:
                         raise TelegramError('TELEGRAM_SEND_RESPONSE_INVALID', uncertain=True)
                 except TelegramError as error:
+                    self.store.timing(key, request_at, self.clock(),
+                        max(0, self.http_monotonic()-http_started),
+                        'UNKNOWN' if error.uncertain else 'REJECTED')
                     self.store.mark(key, 'UNKNOWN' if error.uncertain else 'REJECTED', error.code)
                     if error.retry_after:
                         self.next_send = self.clock() + error.retry_after
                     if error.code in ('TELEGRAM_HTTP_400', 'TELEGRAM_HTTP_401', 'TELEGRAM_HTTP_403', 'TELEGRAM_HTTP_404'):
                         raise
                     continue
+                self.store.timing(key, request_at, self.clock(),
+                    max(0, self.http_monotonic()-http_started), 'SENT')
                 self.store.mark(key, 'SENT', message_id=result['message_id'])
                 sent += len(batch)
             if self.policy:

@@ -26,7 +26,8 @@ class ValidationSupervisorTests(unittest.TestCase):
 
     def test_commands_opt_in_all_services_and_no_order_flags(self):
         args=ca.child_commands(self.har,self.folder,1000,learning_enabled=True,validation_enabled=True,notify_telegram=True)
-        self.assertEqual(set(args),{'quotes','telegram','calendar','learning','archive','evaluation','operations'})
+        self.assertEqual(set(args),{'quotes','telegram','calendar','learning','archive','evaluation','operations',
+                                   'telegram_analytics','strategies','control'})
         self.assertIn('--notify-telegram',args['operations'])
         self.assertNotIn('--notify-telegram',ca.child_commands(self.har,self.folder,1000,validation_enabled=True)['operations'])
         for command in args.values():
@@ -34,12 +35,14 @@ class ValidationSupervisorTests(unittest.TestCase):
 
     def test_start_restart_and_stop_paths_do_not_duplicate_collectors(self):
         (self.folder/'analysis.sqlite3').write_bytes(b'fixture; not opened by supervisor')
-        result=self.s.tick();self.assertEqual(len(self.calls),7)
-        self.s.tick();self.assertEqual(len(self.calls),7)
+        result=self.s.tick();self.assertEqual(len(self.calls),10)
+        self.s.tick();self.assertEqual(len(self.calls),10)
         self.assertTrue(result['validation_enabled']);self.assertFalse(result['trading_enabled'])
         self.s.shutdown()
-        for path in ('archive_audit/stop.request','shadow/evaluation.stop.request','operations/stop.request','learning/stop.request'):
+        for path in ('archive_audit/stop.request','shadow/evaluation.stop.request','operations/stop.request',
+                     'learning/stop.request','telegram_analytics/stop.request','strategy_lab/stop.request'):
             self.assertTrue((self.folder/path).is_file())
+        self.assertTrue((self.root/'telegram/control.stop.request').is_file())
 
     def test_validation_config_has_strict_no_order_mode(self):
         self.assertEqual(ca.validation_config(self.root),dict(enabled=False,notify_telegram=False))

@@ -246,14 +246,18 @@ class LiveShadowTests(unittest.TestCase):
             self.assertFalse(sl.enqueue_capture(self.folder,[self.forecast],self.now))
 
     def test_hash_sampling_changes_each_minute_without_outcome_or_input_order_priority(self):
+        # A temporary filesystem path salts self.key unpredictably. Hash order
+        # is probabilistic across salts, so this finite coverage fixture needs
+        # a stable source identity; production sampling is unchanged.
+        key='5'*64
         forecasts=[dict(self.forecast,id=i+1,asset='PAIR%03d' % i) for i in range(120)]
-        expected=[r['id'] for r in sl._fair_order(forecasts,self.key,self.now)]
+        expected=[r['id'] for r in sl._fair_order(forecasts,key,self.now)]
         altered=[dict(r,outcome='WIN' if r['id']%2 else 'LOSS',entry=9000) for r in reversed(forecasts)]
-        self.assertEqual(expected,[r['id'] for r in sl._fair_order(altered,self.key,self.now)])
-        self.assertNotEqual(expected,[r['id'] for r in sl._fair_order(forecasts,self.key,self.now+60)])
+        self.assertEqual(expected,[r['id'] for r in sl._fair_order(altered,key,self.now)])
+        self.assertNotEqual(expected,[r['id'] for r in sl._fair_order(forecasts,key,self.now+60)])
         observed=set()
         for minute in range(120):
-            observed.update(r['id'] for r in sl._fair_order(forecasts,self.key,self.now+minute*60)[:10])
+            observed.update(r['id'] for r in sl._fair_order(forecasts,key,self.now+minute*60)[:10])
         self.assertEqual(observed,set(range(1,121)))
 
     def test_explicit_background_budget_gives_more_opportunity_without_relaxing_timeliness(self):

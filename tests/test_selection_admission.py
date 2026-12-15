@@ -159,6 +159,12 @@ class FullDecisionGateAdmissionTests(unittest.TestCase):
             clock=lambda:self.f.now, sleeper=self.f.sleep, policy=self.f.policy,
             control_client=self.f.control_client, multi_pair=True, require_validation=True)
         self.gate = self.f.notifier.decision_gate
+        # This suite isolates the existing financial gate; the independent
+        # delivery pause dependency has its own integration regressions.
+        from signaldesk.notification_guard import NotificationGuard
+        self.f.notifier.notification_guard = NotificationGuard(self.f.store.folder.parent,
+            manual_reader=lambda *a,**k:dict(paused=False),
+            outcome_reader=lambda *a,**k:dict(eligible=True,reason_codes=[]))
         self.gate.validator = Mock(side_effect=self.validation)
         self.gate.assessor = Mock(side_effect=self.quality)
 

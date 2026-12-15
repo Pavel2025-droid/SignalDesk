@@ -105,6 +105,15 @@ class MultiDispatcher:
         decisions = {}
         source_path = Path(db.execute('PRAGMA database_list').fetchone()[2])
         now = o.clock()
+        signals = list(signals)
+        had_candidates = bool(signals) or bool(urgent)
+        assets = [s.asset for s in signals] + ([urgent[0]] if urgent else [])
+        allowed_notifications = o.notification_decisions(source_path, assets, now)
+        signals = [s for s in signals if allowed_notifications.get(s.asset, {}).get('eligible')]
+        if urgent and not allowed_notifications.get(urgent[0], {}).get('eligible'):
+            urgent = None
+        if had_candidates and not signals and not urgent:
+            return 0
         wait = o.next_send-now
         if wait>0:
             if wait>tg.MAX_AGE:
@@ -244,6 +253,12 @@ class MultiDispatcher:
                 o.store.mark(key,'SKIPPED','URGENT_STALE_BEFORE_REQUEST')
                 return 0
         request_at = o.clock()
+        assets = [s.asset for s in signals] + ([urgent[0]] if urgent else [])
+        allowed_notifications = o.notification_decisions(source_path, assets, request_at)
+        if any(not allowed_notifications.get(a, {}).get('eligible') for a in assets):
+            self._settle(attempts, 'rejected')
+            o.store.mark(key, 'SKIPPED', 'NOTIFICATION_PAUSED_BEFORE_REQUEST')
+            return 0
         if (int(request_at//60)!=int(reserved_at//60) or
                 any(not 0<=request_at-s.created<=tg.MAX_AGE or
                     not (o.policy.signal_allowed(s.asset,request_at,attempt_id=attempts.get(s.asset)) or
@@ -252,12 +267,15 @@ class MultiDispatcher:
             o.store.mark(key,'SKIPPED','LATE_BEFORE_REQUEST')
             return 0
         o.next_send = request_at+1.1
+        http_started = o.http_monotonic()
         try:
             result = o.client.call('sendMessage',{'chat_id':o.chat_id,'text':text,
                 'allow_paid_broadcast':False,'link_preview_options':{'is_disabled':True}})
-            if not isinstance(result,dict) or type(result.get('message_id')) is not int:
+            if not isinstance(result,dict) or type(result.get('message_id')) is not int or result['message_id'] <= 0:
                 raise tg.TelegramError('TELEGRAM_SEND_RESPONSE_INVALID',uncertain=True)
         except tg.TelegramError as error:
+            o.store.timing(key, request_at, o.clock(), max(0, o.http_monotonic()-http_started),
+                'UNKNOWN' if error.uncertain else 'REJECTED')
             self._settle(attempts,'unknown' if error.uncertain else 'rejected')
             o.store.mark(key,'UNKNOWN' if error.uncertain else 'REJECTED',error.code)
             if error.retry_after:
@@ -265,6 +283,7 @@ class MultiDispatcher:
             if error.code in ('TELEGRAM_HTTP_400','TELEGRAM_HTTP_401','TELEGRAM_HTTP_403','TELEGRAM_HTTP_404'):
                 raise
             return 0
+        o.store.timing(key, request_at, o.clock(), max(0, o.http_monotonic()-http_started), 'SENT')
         o.store.mark(key,'SENT',message_id=result['message_id'])
         if o.decision_gate is not None and signals:
             from .signal_receipts import publish_receipts

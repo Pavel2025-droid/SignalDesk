@@ -15,6 +15,7 @@ from .telegram_notify import data_folder
 
 MAX_JSON=2_000_000
 STALE_SECONDS={'quotes':60,'telegram':90,'calendar':180,'learning':180,'archive':180,'evaluation':90,'capture':150}
+STALE_SECONDS.update(telegram_analytics=120,strategies=120,control=90)
 
 
 def _read(path):
@@ -41,7 +42,9 @@ def snapshot(folder,root=None,now=None):
     paths={'quotes':folder/'status.json','telegram':root/'telegram/poll_status.json',
            'calendar':root/'calendar/status.json','learning':folder/'learning/status.json',
            'archive':folder/'archive_audit/status.json','evaluation':folder/'shadow/evaluation_status.json',
-           'capture':folder/'shadow/capture_status.json'}
+           'capture':folder/'shadow/capture_status.json',
+           'telegram_analytics':folder/'telegram_analytics/status.json',
+           'strategies':folder/'strategy_lab/status.json','control':root/'telegram/control_status.json'}
     services={};issues=[]
     for name,path in paths.items():
         value=_read(path)
@@ -57,15 +60,21 @@ def snapshot(folder,root=None,now=None):
             reason='STATUS_STALE_OR_CLOCK_SKEW' if stale else state))
     supervisor=_read(root/'continuous_status.json')
     learning=services.get('learning',{}).get('details',{})
+    paused=services.get('telegram_analytics',{}).get('details',{}).get('paused_scopes',0)
+    if type(paused) is int and paused>0:
+        issues.append(dict(code='DELIVERED_SIGNALS_AUTO_PAUSED',service='telegram_analytics',
+                           reason='DELIVERED_AUTO_PAUSE_ACTIVE'))
     replays=learning.get('prospective_replay',[])
     for model in replays if isinstance(replays,list) else []:
         if (isinstance(model,dict) and type(model.get('selected_n')) is int and model['selected_n']>=100
                 and type(model.get('selected_unit_ev')) in (int,float) and model['selected_unit_ev']<0):
             issues.append(dict(code='SHADOW_NEGATIVE_RESULT',service='learning',
-                reason='NEGATIVE_SELECTED_SHADOW_RETURN',model_id=str(model.get('model_id',''))[:128]))
+                reason='NEGATIVE_POST_REGISTRATION_REPLAY_NOT_DELIVERED',model_id=str(model.get('model_id',''))[:128]))
     return dict(at_utc=datetime.fromtimestamp(now,timezone.utc).isoformat(),state='attention' if issues else 'ok',
         mode='ANALYSIS_ONLY',trading_enabled=False,services=services,issues=issues,
         supervisor=supervisor,evaluation=_read(folder/'shadow/metrics.json'),
+        telegram_evaluation=_read(folder/'telegram_analytics/metrics.json'),
+        strategy_comparison=_read(folder/'strategy_lab/metrics.json'),
         startup=_read(root/'startup_status.json'),task_registration=_read(root/'startup_task.json'))
 
 
@@ -130,7 +139,16 @@ def monitor_cycle(folder,root=None,*,now=None,notify=False,sender=None):
         events=events[-1000:],last_notice=last_notice))
     value['notification_enabled']=bool(notify)
     value['recent_events']=events[-20:]
-    atomic_json(state_folder/'status.json',value)
+    try:
+        from .signal_dashboard import write_dashboard
+        write_dashboard(folder,value)
+    except (OSError,ValueError,TypeError,OverflowError):
+        value['dashboard_error']='DASHBOARD_WRITE_UNAVAILABLE'
+    # Health/command readers need a small operational record, not another copy
+    # of every model, hourly group and chart point already in separate metrics.
+    published={k:v for k,v in value.items() if k not in ('evaluation','telegram_evaluation','strategy_comparison')}
+    published['metric_files']=['shadow/metrics.json','telegram_analytics/metrics.json','strategy_lab/metrics.json']
+    atomic_json(state_folder/'status.json',published)
     return value
 
 

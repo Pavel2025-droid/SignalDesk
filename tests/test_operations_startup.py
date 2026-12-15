@@ -19,7 +19,10 @@ class OperationsTests(unittest.TestCase):
         self.paths={'quotes':self.folder/'status.json','telegram':self.root/'telegram/poll_status.json',
             'calendar':self.root/'calendar/status.json','learning':self.folder/'learning/status.json',
             'archive':self.folder/'archive_audit/status.json','evaluation':self.folder/'shadow/evaluation_status.json',
-            'capture':self.folder/'shadow/capture_status.json'}
+            'capture':self.folder/'shadow/capture_status.json',
+            'telegram_analytics':self.folder/'telegram_analytics/status.json',
+            'strategies':self.folder/'strategy_lab/status.json',
+            'control':self.root/'telegram/control_status.json'}
         self.healthy()
 
     def write(self,name,data):
@@ -45,6 +48,26 @@ class OperationsTests(unittest.TestCase):
         s=operations.snapshot(self.folder,self.root,self.now)
         self.assertFalse(s['services']['quotes']['healthy'])
         self.assertEqual(s['services']['telegram']['details']['error_code'],'STATUS_TOO_LARGE')
+
+    def test_health_record_keeps_large_analytics_in_separate_metric_files(self):
+        metrics=self.folder/'telegram_analytics/metrics.json'
+        metrics.write_text(json.dumps(dict(windows={},pair_hours=['x'*1000]*1500)))
+        operations.monitor_cycle(self.folder,self.root,now=self.now)
+        status=self.folder/'operations/status.json'
+        value=json.loads(status.read_text(encoding='utf-8-sig'))
+        self.assertLess(status.stat().st_size,50000)
+        self.assertNotIn('telegram_evaluation',value)
+        self.assertIn('telegram_analytics/metrics.json',value['metric_files'])
+
+    def test_delivered_autopause_and_historical_replay_have_distinct_reasons(self):
+        stamp=datetime.fromtimestamp(self.now,timezone.utc).isoformat()
+        self.write('telegram_analytics',dict(state='ready',at_utc=stamp,paused_scopes=1))
+        self.write('learning',dict(state='collecting',at_utc=stamp,
+            prospective_replay=[dict(model_id='fixture',selected_n=100,selected_unit_ev=-.1)]))
+        result=operations.snapshot(self.folder,self.root,self.now)
+        reasons={i['code']:i['reason'] for i in result['issues']}
+        self.assertEqual(reasons['DELIVERED_SIGNALS_AUTO_PAUSED'],'DELIVERED_AUTO_PAUSE_ACTIVE')
+        self.assertEqual(reasons['SHADOW_NEGATIVE_RESULT'],'NEGATIVE_POST_REGISTRATION_REPLAY_NOT_DELIVERED')
 
     def test_negative_shadow_model_is_flagged_with_sufficient_count(self):
         self.write('learning',dict(state='collecting',at_utc=datetime.fromtimestamp(self.now,timezone.utc).isoformat(),

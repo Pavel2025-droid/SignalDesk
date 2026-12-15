@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, messagebox
 from tkinter.scrolledtext import ScrolledText
 
 from .operations import _read,snapshot
 from .telegram_notify import data_folder
 
 LABELS={'quotes':'Котировки','telegram':'Telegram','calendar':'Календарь',
-        'learning':'Обучение','archive':'Архивный аудит','evaluation':'Проверка прогнозов','capture':'Запись до исхода'}
+        'learning':'Обучение','archive':'Архивный аудит','evaluation':'Проверка прогнозов','capture':'Запись до исхода',
+        'telegram_analytics':'Результаты Telegram','strategies':'Пять стратегий','control':'Команды с телефона'}
 
 
 def _n(value):
@@ -54,7 +56,42 @@ def describe(value):
     issues=value.get('issues',[])
     ops.extend(str(item.get('service',''))+': '+str(item.get('reason','')) for item in issues if isinstance(item,dict))
     if not issues:ops.append('Свежие статусы всех компонентов; ошибок не обнаружено.')
-    return dict(models='\n'.join(models),archive='\n'.join(audit),operations='\n'.join(ops))
+    delivered=value.get('telegram_evaluation',{})
+    delivered=delivered if isinstance(delivered,dict) else {}
+    telegram=['ПОДТВЕРЖДЁННЫЕ TELEGRAM-СИГНАЛЫ',
+        'Приём API Telegram не означает прочтение сообщения на телефоне.',
+        'Исход считается от цены формирования сигнала, не фактической цены вашего входа.','']
+    windows=delivered.get('windows',{})
+    for window,row in windows.items() if isinstance(windows,dict) else []:
+        if not isinstance(row,dict):continue
+        telegram.extend([str(window),f"Исходы: {_n(row.get('n'))}; WIN: {_n(row.get('wins'))}; LOSS: {_n(row.get('losses'))}; TIE: {_n(row.get('ties'))}",
+            'EV на единицу ставки: '+_n(row.get('unit_ev')),
+            'Максимальная условная просадка: '+_n(row.get('max_drawdown_units',row.get('max_drawdown'))),''])
+    telegram.append('Доставка, пропуски и задержки: '+str(delivered.get('coverage',{})))
+    telegram.append('Паузы: '+str(delivered.get('guards',delivered.get('pauses',{}))))
+    telegram.append('График результата и просадки доступен по кнопке «Графики».')
+    telegram.extend(['','ПОСЛЕДНИЕ ПОДТВЕРЖДЁННЫЕ ОТПРАВКИ:'])
+    recent=delivered.get('recent_signals',[])
+    for row in recent[:20] if isinstance(recent,list) else []:
+        if not isinstance(row,dict):continue
+        direction={'call':'🟢 ↑','put':'🔴 ↓'}.get(row.get('direction'),'н/д')
+        outcome=row.get('outcome');outcome=outcome.get('outcome') if isinstance(outcome,dict) else outcome
+        telegram.append(str(row.get('asset','н/д'))+' '+direction+' · '+str(row.get('status','н/д'))+
+            ' · '+str(outcome or 'н/д')+' · формирование→ACK '+_n(row.get('ack_latency'))+' с')
+    laboratory=value.get('strategy_comparison',{})
+    laboratory=laboratory if isinstance(laboratory,dict) else {}
+    comparison=['ПЯТЬ ЗАМОРОЖЕННЫХ СТРАТЕГИЙ — PAPER',
+        'Одинаковые записанные до исхода возможности; пропуск — не выигрыш.',
+        'Стратегия не выбирается автоматически.','']
+    rules=laboratory.get('strategies',{})
+    for name,row in rules.items() if isinstance(rules,dict) else []:
+        if not isinstance(row,dict):continue
+        comparison.extend([str(name),
+            'Возможности: '+_n(row.get('n_opportunities'))+'; прогнозы: '+_n(row.get('n_trades')),
+            'EV на прогноз: '+_n(row.get('unit_ev',row.get('trade_ev',row.get('trade_unit_ev')))),
+            'EV на возможность: '+_n(row.get('opportunity_unit_ev',row.get('opportunity_ev'))),''])
+    return dict(models='\n'.join(models),archive='\n'.join(audit),operations='\n'.join(ops),
+                telegram='\n'.join(telegram),strategies='\n'.join(comparison))
 
 
 def current_snapshot(root=None):
@@ -78,6 +115,7 @@ class OperationsWindow(tk.Toplevel):
         self.status=tk.StringVar(value='Чтение локальных статусов…')
         ttk.Label(top,textvariable=self.status,wraplength=950).pack(side='left',fill='x',expand=True)
         ttk.Button(top,text='Обновить',command=self.refresh).pack(side='right')
+        ttk.Button(top,text='Графики',command=self.open_charts).pack(side='right',padx=5)
         self.table=ttk.Treeview(self,columns=('state','age','health'),show='tree headings',height=7)
         self.table.heading('#0',text='Компонент');self.table.column('#0',width=210)
         for key,title,width in (('state','Состояние',260),('age','Возраст статуса, с',160),('health','Проверка',140)):
@@ -85,7 +123,8 @@ class OperationsWindow(tk.Toplevel):
         self.table.pack(fill='x',padx=10,pady=5)
         book=ttk.Notebook(self);book.pack(fill='both',expand=True,padx=10,pady=8)
         self.panels={}
-        for key,title in (('models','Модели и калибровка'),('archive','Качество архива'),('operations','Сбои и восстановление')):
+        for key,title in (('telegram','Результаты Telegram'),('strategies','Сравнение стратегий'),
+                          ('models','Модели и калибровка'),('archive','Качество архива'),('operations','Сбои и восстановление')):
             frame=ttk.Frame(book);book.add(frame,text=title)
             text=ScrolledText(frame,wrap='word',font=('Consolas',10));text.pack(fill='both',expand=True)
             self.panels[key]=text
@@ -117,3 +156,14 @@ class OperationsWindow(tk.Toplevel):
         if self._job is not None:
             self.after_cancel(self._job);self._job=None
         self.destroy()
+
+    def open_charts(self):
+        root=Path(data_folder()).resolve()
+        try:
+            folder=Path(_read(root/'active_analysis_session.json')['folder']).resolve()
+            if not folder.is_relative_to(root/'analysis'):raise ValueError('Outside source root')
+            path=folder/'operations/signals.html'
+            if not path.is_file():raise OSError('Not ready')
+            os.startfile(path)
+        except (KeyError,TypeError,ValueError,OSError):
+            messagebox.showinfo('SignalDesk','График ещё не подготовлен. Дождитесь следующего обновления аналитики.',parent=self)
