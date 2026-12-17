@@ -76,6 +76,9 @@ class LiveShadowTests(unittest.TestCase):
             state.commit()
 
     def capture(self,**kwargs):
+        # Semantic fixtures control both clocks. Slow VM scheduling is tested
+        # separately through explicit advancing monotonic clocks below.
+        kwargs.setdefault('monotonic',lambda:0.)
         return sl.capture_batch(self.db,self.folder,[self.forecast],self.now,wall_clock=lambda:self.now+.1,**kwargs)
 
     def receipts(self):
@@ -112,7 +115,8 @@ class LiveShadowTests(unittest.TestCase):
                 with self.subTest(query=query),self.assertRaises(sqlite3.IntegrityError):db.execute(query)
 
     def test_late_capture_cannot_be_backdated_into_a_live_forecast(self):
-        result=sl.capture_batch(self.db,self.folder,[self.forecast],self.now,wall_clock=lambda:self.now+6)
+        result=sl.capture_batch(self.db,self.folder,[self.forecast],self.now,
+            wall_clock=lambda:self.now+6,monotonic=lambda:0.)
         self.assertEqual(result['captured'],0)
         self.assertEqual(result['skipped'],{'LATE_OR_FUTURE_CAPTURE':1})
         self.assertEqual(self.receipts(),[])
@@ -160,7 +164,8 @@ class LiveShadowTests(unittest.TestCase):
         self.db.commit()
         self.assertEqual(self.capture()['skipped'],{'PAYOUT_UNKNOWN':1})
         forecast=copy.deepcopy(self.forecast);forecast['entry']=9.
-        result=sl.capture_batch(self.db,self.folder,[forecast],self.now,wall_clock=lambda:self.now+.1)
+        result=sl.capture_batch(self.db,self.folder,[forecast],self.now,
+            wall_clock=lambda:self.now+.1,monotonic=lambda:0.)
         self.assertEqual(result['skipped'],{'SOURCE_FORECAST_MISMATCH':1})
 
     def test_below_payout_policy_still_records_calibration_but_is_not_selected(self):
@@ -193,11 +198,36 @@ class LiveShadowTests(unittest.TestCase):
         self.assertIn('SOURCE_NOT_COMMITTED',result['skipped'])
         self.db.rollback()
 
+    def test_controlled_fixture_clock_preserves_explicit_deadline_rejection(self):
+        ticks=[0.]
+        def advancing_clock():
+            ticks[0]+=.11
+            return ticks[0]
+        # No host-speed deadline can affect the semantic fixture, but an
+        # explicitly injected budget clock must still reach the production
+        # cancellation path. The default 0.2-second budget is unchanged.
+        with patch.object(sl.time,'monotonic',side_effect=AssertionError('Host clock used by semantic fixture')):
+            timed_out=self.capture(monotonic=advancing_clock)
+            self.assertEqual(timed_out['captured'],0,timed_out)
+            self.assertIn('CAPTURE_BUDGET_EXCEEDED',timed_out['skipped'])
+            self.assertEqual(timed_out['work_budget_seconds'],.2)
+            captured=self.capture()
+        self.assertEqual(captured['captured'],1,captured)
+        self.assertEqual(captured['work_budget_seconds'],.2)
+        self.assertEqual(captured['elapsed_seconds'],0)
+        payload,checksum,valid,committed=self.receipts()[0]
+        payload=json.loads(payload)
+        self.assertEqual(checksum,sl.digest(payload))
+        self.assertEqual(valid,1)
+        self.assertLess(committed,payload['due'])
+        self.assertLessEqual(committed,payload['created']+5)
+
     def test_invalid_budget_and_numerics_are_rejected(self):
         for value in (0,-1,2.01,True,float('nan')):
             with self.subTest(value=value),self.assertRaises(ValueError):self.capture(budget_seconds=value)
         invalid=dict(self.forecast,entry=math.nan)
-        result=sl.capture_batch(self.db,self.folder,[invalid],self.now,wall_clock=lambda:self.now+.1)
+        result=sl.capture_batch(self.db,self.folder,[invalid],self.now,
+            wall_clock=lambda:self.now+.1,monotonic=lambda:0.)
         self.assertEqual(result['skipped'],{'INVALID_FORECAST':1})
 
     def test_explicit_opt_in_is_required_and_invalid_configuration_fails_closed(self):
@@ -214,15 +244,17 @@ class LiveShadowTests(unittest.TestCase):
 
     def test_arbitrary_iterables_and_oversized_batches_cannot_hide_work(self):
         with self.assertRaises(ValueError):
-            sl.capture_batch(self.db,self.folder,iter([self.forecast]),self.now)
+            sl.capture_batch(self.db,self.folder,iter([self.forecast]),self.now,monotonic=lambda:0.)
         batch=[dict(self.forecast) for _ in range(sl.MAX_FORECASTS+3)]
-        result=sl.capture_batch(self.db,self.folder,batch,self.now,wall_clock=lambda:self.now+.1)
+        result=sl.capture_batch(self.db,self.folder,batch,self.now,
+            wall_clock=lambda:self.now+.1,monotonic=lambda:0.)
         self.assertEqual(result['requested'],len(batch))
         self.assertEqual(result['skipped']['FORECAST_BATCH_LIMIT'],3)
 
     def test_commit_observed_after_window_is_retained_but_not_qualified(self):
         clocks=iter([self.now+.1,self.now+.1,self.now+.1,self.now+6])
-        result=sl.capture_batch(self.db,self.folder,[self.forecast],self.now,wall_clock=lambda:next(clocks,self.now+6))
+        result=sl.capture_batch(self.db,self.folder,[self.forecast],self.now,
+            wall_clock=lambda:next(clocks,self.now+6),monotonic=lambda:0.)
         self.assertEqual(result['captured'],0)
         self.assertEqual(result['skipped'],{'COMMIT_AFTER_CAPTURE_WINDOW':1})
         self.assertEqual(self.receipts()[0][2],0)
@@ -274,7 +306,7 @@ class LiveShadowTests(unittest.TestCase):
         self.assertEqual(result['captured'],1,result)
         self.assertEqual(result['work_budget_seconds'],1.5)
         late=sl.capture_batch(self.db,self.folder,[self.forecast],self.now,
-                              wall_clock=lambda:self.now+6,budget_seconds=1.5)
+                              wall_clock=lambda:self.now+6,budget_seconds=1.5,monotonic=lambda:0.)
         self.assertEqual(late['captured'],0)
         self.assertEqual(late['skipped'],{'LATE_OR_FUTURE_CAPTURE':1})
 
