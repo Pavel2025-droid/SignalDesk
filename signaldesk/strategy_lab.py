@@ -62,7 +62,9 @@ def _same(a, b):
 
 
 class LabError(ValueError):
-    pass
+    def __init__(self, reason, diagnostics=None):
+        super().__init__(reason)
+        self.diagnostics = diagnostics
 
 
 class Cancelled(RuntimeError):
@@ -104,6 +106,9 @@ def _schema(db):
       CREATE TABLE IF NOT EXISTS evaluations(
         opportunity_id INTEGER PRIMARY KEY,due REAL NOT NULL,status TEXT NOT NULL,reason TEXT NOT NULL,
         evaluated_at REAL NOT NULL);
+      CREATE TABLE IF NOT EXISTS formation_diagnostics(
+        opportunity_id INTEGER NOT NULL,code TEXT NOT NULL,details_json TEXT NOT NULL,
+        PRIMARY KEY(opportunity_id,code));
       CREATE INDEX IF NOT EXISTS evaluation_pending_due ON evaluations(status,due,opportunity_id);
       CREATE TABLE IF NOT EXISTS outcomes(
         opportunity_id INTEGER PRIMARY KEY,exit_ts REAL NOT NULL,exit_price REAL NOT NULL,
@@ -114,7 +119,7 @@ def _schema(db):
         outcome TEXT NOT NULL,unit_return REAL NOT NULL,PRIMARY KEY(opportunity_id,strategy));
       CREATE INDEX IF NOT EXISTS strategy_return_time ON strategy_returns(strategy,created,due);
     ''')
-    for table in ('registrations', 'attempts', 'opportunities', 'receipt_commits', 'outcomes', 'strategy_returns'):
+    for table in ('registrations', 'attempts', 'opportunities', 'receipt_commits', 'outcomes', 'strategy_returns', 'formation_diagnostics'):
         for action in ('UPDATE', 'DELETE'):
             db.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_no_{action.lower()} BEFORE {action} ON {table} "
                        "BEGIN SELECT RAISE(ABORT,'strategy evidence is immutable'); END")
@@ -241,15 +246,19 @@ def strategy_directions(bars, source_key, asset, minute):
     return result
 
 
-def formation(source, asset, created, check=lambda: None, *, live=False):
+def formation(source, asset, created, check=lambda: None, *, live=False, quote_highwater=None):
     """Reconstruct only stream ticks available at formation, with bounded reads."""
+    if quote_highwater is not None and (type(quote_highwater) is not int or not 1 <= quote_highwater < 2**63):
+        raise LabError('INVALID_FORMATION_QUOTE_SNAPSHOT')
     boundary = int(created // 60) * 60
     if live:
         newest = source.execute("SELECT ts,received FROM quotes WHERE asset=? AND kind='stream' ORDER BY ts DESC LIMIT 1", (asset,)).fetchone()
         if newest and any(_number(value) and value > created+5 for value in newest):
             raise LabError('SOURCE_CLOCK_AHEAD_OF_FORMATION')
-    raw = source.execute("SELECT ts,price,kind,received FROM quotes WHERE asset=? AND ts>=? AND ts<=? "
-                         'ORDER BY ts LIMIT ?', (asset, boundary - 1260, created, MAX_QUOTES + 1)).fetchall()
+    restriction = ' AND rowid<=?' if quote_highwater is not None else ''
+    args = (asset, boundary - 1260, created) + ((quote_highwater,) if quote_highwater is not None else ())
+    raw = source.execute("SELECT ts,price,kind,received FROM quotes WHERE asset=? AND ts>=? AND ts<=?"
+                         + restriction + ' ORDER BY ts LIMIT ?', (*args, MAX_QUOTES + 1)).fetchall()
     check()
     if len(raw) > MAX_QUOTES:raise LabError('FORMATION_QUOTE_RESOURCE_LIMIT')
     ticks = []
@@ -307,7 +316,14 @@ def capture_one(source, db, asset, created, registered, identity, clock=time.tim
     if not 0 <= created - minute * 60 <= 5:raise LabError('OUTSIDE_CAPTURE_WINDOW')
     source.execute('BEGIN')
     try:
-        proof = formation(source, asset, created, check, live=True)
+        # received is the collector's frame time, not the database commit time.
+        # A buffered frame can be inserted after this snapshot with received <=
+        # created. Seal snapshot visibility so replay cannot replace the entry
+        # with a tick that this consumer had not seen. Existing-row mutations
+        # remain subject to the independent feature/hash comparison below.
+        anchor = source.execute('SELECT rowid,* FROM quotes ORDER BY rowid DESC LIMIT 1').fetchone()
+        highwater = anchor[0] if anchor else None
+        proof = formation(source, asset, created, check, live=True, quote_highwater=highwater)
         market = source.execute('SELECT payout,available,time60,updated,connection_epoch FROM market_assets WHERE asset=?', (asset,)).fetchone()
         if (not market or market[1] != 1 or market[2] != 1 or not _same(market[0], proof['payout'])
                 or not all(_number(market[i]) for i in (3, 4)) or not 0 <= market[4] <= market[3] <= created
@@ -319,6 +335,8 @@ def capture_one(source, db, asset, created, registered, identity, clock=time.tim
     payload = dict(version=VERSION, protocol_hash=PROTOCOL_HASH, registered_at=registered,
         source_key=identity['source_key'], source_identity=identity['identity'], asset=asset, minute=minute,
         created=created, due=created + 60, recorded_at=recorded, **proof,
+        formation_snapshot_version='sqlite_rowid_highwater_v1',
+        quote_snapshot=dict(version='sqlite_rowid_highwater_v1', highwater=highwater, anchor_sha256=_hash(anchor)),
         feature_sha256=_hash(proof), directions=strategy_directions(proof['bars'], identity['source_key'], asset, minute))
     packed = _json(payload)
     with db:
@@ -357,10 +375,40 @@ def validate_receipt(row, identity, registered):
             or row[4] >= p['due']):raise LabError('RECEIPT_COMMIT_NOT_TIMELY')
     if len(row)>5 and (row[5]!=p['asset'] or row[6]!=p['minute'] or not _same(row[7],p['created']) or not _same(row[8],p['due'])):
         raise LabError('RECEIPT_BINDING_MISMATCH')
+    if ('quote_snapshot' in p) != ('formation_snapshot_version' in p):
+        raise LabError('RECEIPT_QUOTE_SNAPSHOT_INVALID')
+    if 'quote_snapshot' in p:
+        snapshot = p['quote_snapshot']
+        if (not isinstance(snapshot, dict) or set(snapshot) != {'version', 'highwater', 'anchor_sha256'}
+                or snapshot['version'] != 'sqlite_rowid_highwater_v1'
+                or p['formation_snapshot_version'] != snapshot['version']
+                or type(snapshot['highwater']) is not int or not 1 <= snapshot['highwater'] < 2**63):
+            raise LabError('RECEIPT_QUOTE_SNAPSHOT_INVALID')
+        anchor_hash = snapshot['anchor_sha256']
+        if (not isinstance(anchor_hash, str) or len(anchor_hash) != 64
+                or any(c not in '0123456789abcdef' for c in anchor_hash)):
+            raise LabError('RECEIPT_QUOTE_SNAPSHOT_INVALID')
     expected = strategy_directions(p.get('bars'), identity['source_key'], p['asset'], p['minute'])
     proof = {key: p[key] for key in ('bars', 'entry_ts', 'entry', 'entry_received', 'payout')}
     if p.get('directions') != expected or p.get('feature_sha256') != _hash(proof):raise LabError('STRATEGY_OR_FEATURE_TAMPERED')
     return p
+
+
+def _formation_diagnostics(payload, proof):
+    """Explain an integrity rejection without replacing its sealed evidence."""
+    old = {key: payload[key] for key in ('bars', 'entry_ts', 'entry', 'entry_received', 'payout')}
+    codes = []
+    for key in ('entry_ts', 'entry', 'entry_received', 'payout'):
+        if old[key] != proof[key]:
+            codes.append({'entry_ts': 'ENTRY_TIMESTAMP_CHANGED', 'entry': 'ENTRY_PRICE_CHANGED',
+                          'entry_received': 'ENTRY_RECEIPT_TIME_CHANGED', 'payout': 'PAYOUT_CHANGED'}[key])
+    changed_bars = [a['minute'] for a, b in zip(old['bars'], proof['bars']) if a != b]
+    if changed_bars:codes.append('CLOSED_BAR_EVIDENCE_CHANGED')
+    # Keep the broad reason stable for legacy consumers; subreasons are additive.
+    return dict(codes=codes or ['FEATURE_ENCODING_CHANGED'],
+                sealed_feature_sha256=payload['feature_sha256'], replay_feature_sha256=_hash(proof),
+                changed_bar_minutes=changed_bars,
+                quote_snapshot_version=payload.get('quote_snapshot', {}).get('version', 'legacy_received_time_only'))
 
 
 def settle_one(source, db, opportunity_id, identity, registered, now, check=lambda: None):
@@ -370,14 +418,20 @@ def settle_one(source, db, opportunity_id, identity, registered, now, check=lamb
     if row is None:raise LabError('RECEIPT_MISSING')
     prior = db.execute('SELECT status FROM evaluations WHERE opportunity_id=?', (opportunity_id,)).fetchone()
     if prior and prior[0] != 'PENDING':return prior[0]
-    reason = None
+    reason = diagnostics = None
     try:
         p = validate_receipt(row, identity, registered)
         if now < p['due'] + 7:return 'PENDING'
         source.execute('BEGIN')
         try:
-            proof = formation(source, p['asset'], p['created'], check)
-            if p['feature_sha256'] != _hash(proof):raise LabError('SOURCE_FORMATION_CHANGED')
+            snapshot = p.get('quote_snapshot', {})
+            if snapshot:
+                anchor = source.execute('SELECT rowid,* FROM quotes WHERE rowid=?', (snapshot['highwater'],)).fetchone()
+                if anchor is None or _hash(anchor) != snapshot['anchor_sha256']:
+                    raise LabError('SOURCE_QUOTE_SNAPSHOT_ANCHOR_CHANGED')
+            proof = formation(source, p['asset'], p['created'], check, quote_highwater=snapshot.get('highwater'))
+            if p['feature_sha256'] != _hash(proof):
+                raise LabError('SOURCE_FORMATION_CHANGED', _formation_diagnostics(p, proof))
             tick = source.execute("SELECT ts,price,received FROM quotes WHERE asset=? AND kind='stream' AND ts>=? AND ts<=? ORDER BY ts LIMIT 1",
                                   (p['asset'], p['due'], p['due'] + 5)).fetchone()
             check()
@@ -388,8 +442,13 @@ def settle_one(source, db, opportunity_id, identity, registered, now, check=lamb
         finally:source.rollback()
     except (LabError, KeyError, TypeError, ValueError, OverflowError) as error:
         reason = str(error) if isinstance(error, LabError) else 'RECEIPT_OR_FORMATION_INVALID'
+        diagnostics = error.diagnostics if isinstance(error, LabError) else None
     if reason:
-        with db:db.execute("UPDATE evaluations SET status='REJECTED',reason=?,evaluated_at=? WHERE opportunity_id=? AND status='PENDING'", (reason, now, opportunity_id))
+        with db:
+            db.execute("UPDATE evaluations SET status='REJECTED',reason=?,evaluated_at=? WHERE opportunity_id=? AND status='PENDING'", (reason, now, opportunity_id))
+            if diagnostics:
+                db.executemany('INSERT INTO formation_diagnostics VALUES (?,?,?)',
+                               [(opportunity_id, code, _json(diagnostics)) for code in diagnostics['codes']])
         return 'REJECTED'
     delta = price - p['entry']
     evidence = dict(protocol_hash=PROTOCOL_HASH, payload_sha256=row[2], exit_ts=ts, exit_price=price,
@@ -408,9 +467,11 @@ def settle_one(source, db, opportunity_id, identity, registered, now, check=lamb
 def _summary(db, name, since, now, check):
     args = (name, since, now)
     row = db.execute('''SELECT COUNT(*),SUM(direction IS NOT NULL),SUM(outcome='WIN'),SUM(outcome='LOSS'),
-        SUM(outcome='TIE'),SUM(unit_return),SUM(MAX(0,unit_return)),SUM(MAX(0,-unit_return)),MIN(payout),MAX(payout)
+        SUM(outcome='TIE'),SUM(unit_return),SUM(MAX(0,unit_return)),SUM(MAX(0,-unit_return)),MIN(payout),MAX(payout),
+        COUNT(DISTINCT CAST(created/60 AS INTEGER)),COUNT(DISTINCT CAST(created/3600 AS INTEGER)),
+        COUNT(DISTINCT CAST(created/86400 AS INTEGER))
         FROM strategy_returns WHERE strategy=? AND created>=? AND created<=?''', args).fetchone()
-    n, trades, wins, losses, ties, net, gross_win, gross_loss, minimum, maximum = row
+    n, trades, wins, losses, ties, net, gross_win, gross_loss, minimum, maximum, minutes, hours, days = row
     trades, wins, losses, ties, net, gross_win, gross_loss = (v or 0 for v in (trades, wins, losses, ties, net, gross_win, gross_loss))
     equity = peak = drawdown = 0.0
     curve = []
@@ -425,6 +486,8 @@ def _summary(db, name, since, now, check):
         coverage=trades/n if n else None, net_unit_return=net, unit_ev=net/trades if trades else None,
         opportunity_unit_ev=net/n if n else None, profit_factor=gross_win/gross_loss if gross_loss else None,
         max_drawdown_units_by_due=drawdown if n else None, min_payout=minimum, max_payout=maximum,
+        formation_minutes=minutes, formation_hours=hours, formation_days=days,
+        temporal_group_scope='UTC_formation_buckets;not_independent_samples',
         equity_curve=curve, curve_full_points=full_points, curve_display_cap=300,
         account_profit=False, eligible_for_live=False)
 
@@ -443,11 +506,15 @@ def build_metrics(db, now, check=lambda: None):
     coverage = dict(db.execute('SELECT status,COUNT(*) FROM evaluations GROUP BY status').fetchall())
     reasons = dict(db.execute("SELECT reason,COUNT(*) FROM evaluations WHERE status!='RESOLVED' GROUP BY reason").fetchall())
     attempts = dict(db.execute('SELECT reason,COUNT(*) FROM attempts GROUP BY reason').fetchall())
+    diagnostics = dict(db.execute('SELECT code,COUNT(*) FROM formation_diagnostics GROUP BY code').fetchall())
+    undiagnosed = db.execute("SELECT COUNT(*) FROM evaluations e WHERE reason='SOURCE_FORMATION_CHANGED' "
+        'AND NOT EXISTS (SELECT 1 FROM formation_diagnostics d WHERE d.opportunity_id=e.opportunity_id)').fetchone()[0]
     result = dict(version=VERSION, protocol_hash=PROTOCOL_HASH, as_of=now, account_profit=False,
         eligible_for_live=False, selection_or_fitting=False, strategy_count=5, benchmark_count=2,
         comparison_scope='same_sealed_uniform_asset_minute_opportunities;abstention_zero_per_opportunity',
         coverage=dict(total=sum(coverage.values()), status_counts=coverage, reasons=reasons),
         capture_attempt_reasons=attempts, windows={}, independence_claim=False,
+        formation_rejection_diagnostics=diagnostics, legacy_formation_rejections_without_diagnostics=undiagnosed,
         additional_costs='unknown_not_subtracted', drawdown_scope='unit_per_trade;simultaneous_due_grouped;no_capital_or_overlap_limits',
         capture_scope='valid_stream_opportunities_actually_captured;resource_and_time_skips_are_not_hidden')
     identity = _meta(db, 'source')
@@ -484,6 +551,17 @@ def render_report(status, metrics):
         lines.append(f"| {name} | {row['n_opportunities']} | {row['n_trades']} | {row['abstentions']} | "
                      f"{row['wins']} / {row['losses']} / {row['ties']} | {fmt(row['unit_ev'])} | "
                      f"{fmt(row['opportunity_unit_ev'])} | {fmt(row['profit_factor'])} | {fmt(row['max_drawdown_units_by_due'])} |")
+    exposure = metrics['windows']['7d'][STRATEGIES[0]]
+    lines += ['', f"Временной охват общей выборки: {exposure['formation_minutes']} минутных групп, "
+              f"{exposure['formation_hours']} часовых групп, {exposure['formation_days']} UTC-дней.",
+              'Это группы времени формирования, не оценка числа независимых наблюдений.',
+              'Причины исключений: ' + _json(metrics['coverage']['reasons']),
+              'Уточнения изменений источника (одна запись может иметь несколько): ' + _json(metrics['formation_rejection_diagnostics']),
+              'Прежние отклонения без уточнения сохранены: ' + str(metrics['legacy_formation_rejections_without_diagnostics']),
+              'Новые квитанции фиксируют rowid-снимок видимых котировок и его якорь. '
+              'Время приёма сетевого кадра не означает, что он уже был записан в базу.',
+              'Позже записанные кадры не заменяют зафиксированный вход; изменения существующих строк отклоняются. '
+              'Прежние квитанции проверяются прежним строгим пересчётом, старые исходы не меняются.']
     lines += ['', 'Доходность условная: единица на каждую сделку; ничья и пропуск дают 0. Это не деньги или просадка счёта.',
         'Паузы источника, неполные бары и превышение бюджета исключаются с причинами. Когорта не объявляется всем рынком.',
         'Дополнительные издержки неизвестны. Стратегия-победитель автоматически не выбирается, параметры не оптимизируются.',

@@ -221,6 +221,39 @@ class LearningDataTests(unittest.TestCase):
         self.assertEqual(self.state.execute('SELECT COUNT(*) FROM learning_examples').fetchone()[0],0)
         self.assertEqual(self.collect(BASE+2001)['accepted'],2)
 
+    def test_batch_boundary_holds_back_all_assets_at_an_unfinished_time(self):
+        self.signal(0)
+        self.signal(1)
+        self.source.execute("INSERT INTO asset_payout_events VALUES ('GBPUSD',?,92,1,1)",(BASE-1000,))
+        self.signal(1,asset='GBPUSD',exit_price=.95)
+        before=self.path.read_bytes()
+        first=self.collect(BASE+5000,batch_size=2)
+        self.assertEqual(first['total_valid'],2)
+        self.assertEqual(first['withheld_valid'],1)
+        self.assertEqual(first['incomplete_created'],BASE+1800)
+        rows=data.load_samples(self.state,max_samples=1,before=first['incomplete_created'])
+        self.assertEqual([r['id'] for r in rows],[1])
+        second=self.collect(BASE+5001,batch_size=2)
+        self.assertEqual(second['withheld_valid'],0)
+        self.assertIsNone(second['incomplete_created'])
+        rows=data.load_samples(self.state,before=second['incomplete_created'])
+        self.assertEqual([r['id'] for r in rows],[1,2,3])
+        self.assertEqual([r['y'] for r in rows],[1,1,0])
+        self.assertEqual(self.path.read_bytes(),before)
+
+    def test_partial_bootstrap_group_is_excluded_across_restarts(self):
+        self.signal(0)
+        for asset in ('GBPUSD','USDJPY'):
+            self.source.execute("INSERT INTO asset_payout_events VALUES (?, ?,92,1,1)",(asset,BASE-1000))
+            self.signal(0,asset=asset)
+        self.signal(1)
+        a=self.collect(BASE+5000,batch_size=1,bootstrap_rows=3)
+        b=self.collect(BASE+5001,batch_size=2,bootstrap_rows=3)
+        self.assertEqual(a['excluded'],{'PARTIAL_BOOTSTRAP_GROUP':1})
+        self.assertEqual(b['excluded'],a['excluded'])
+        self.assertEqual(b['total_valid'],1)
+        self.assertEqual([r['id'] for r in data.load_samples(self.state)],[4])
+
     def test_latest_load_limit_is_chronologically_returned(self):
         for i in range(4):self.signal(i)
         self.collect(BASE+10000)

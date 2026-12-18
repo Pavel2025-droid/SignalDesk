@@ -45,6 +45,16 @@ class FakeClient:
 
 
 class TelegramControlTests(unittest.TestCase):
+    def test_stats_displays_observations_without_counting_them_as_forecast_outcomes(self):
+        metrics=dict(windows={'24h':dict(n=0,wins=0,losses=0,ties=0,pending=0,rejected=0)},
+            message_categories_24h=dict(forecast=0,emergency_observation=719,unknown=3,
+                acknowledged=722,scope='this_source_acknowledged_messages',counts_are_messages_not_forecasts=True))
+        text=self.worker._stats_text(metrics)
+        self.assertIn('Исходы: 0',text)
+        self.assertIn('наблюдения о скачке 719',text)
+        self.assertIn('неустановленный тип 3',text)
+        self.assertIn('не равнозначно',text)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -337,7 +347,8 @@ class TelegramControlTests(unittest.TestCase):
         text = self.replies()[-1]
         self.assertIn('свежих 42 / 45', text)
         self.assertIn('8 циклов', text)
-        self.assertIn('торговля выключена', text)
+        self.assertIn('заявки сборщика выключены', text)
+        self.assertIn('Отдельный DEMO-исполнитель: not_configured', text)
 
     def test_bad_reply_ack_is_unknown_and_poll_reply_attempts_are_bounded(self):
         self.client.error = TransportError('not logged')
@@ -379,6 +390,23 @@ class TelegramControlTests(unittest.TestCase):
         self.assertTrue(control.read_manual_pause(self.root, self.now)['paused'])
         self.assertFalse(control._number(giant))
 
+    def test_status_includes_fresh_counts_without_private_selection_details(self):
+        from signaldesk.signal_receipts import source_key
+        path=self.root/'telegram/selection_status.json'
+        doc=dict(at_utc=datetime.fromtimestamp(NOW,timezone.utc).isoformat(),
+            source_key=source_key(self.folder/'analysis.sqlite3'),token='PRIVATE',
+            candidate_admission=dict(as_of=NOW,candidates_tested=9,admitted=0,rejected=9,
+                reason_counts={'ADMISSION_NON_POSITIVE_ADJUSTED_EV':9}))
+        path.write_text(json.dumps(doc))
+        value=self.worker._reply('status',NOW)
+        self.assertIn('Рассмотрено 9',value)
+        self.assertNotIn('PRIVATE',value)
+        self.assertNotIn('Рассмотрено 9',self.worker._reply('status',NOW+100))
+        doc['source_key']='other'
+        path.write_text(json.dumps(doc))
+        self.assertNotIn('Рассмотрено 9',self.worker._reply('status',NOW))
+        self.assertFalse(self.client.calls)
+
     def test_cli_once_uses_paired_config_and_closes_without_order_api(self):
         config = dict(chat_id=OWNER, bot_username='SignalDesk_test_bot', bot_id=None)
         with patch('signaldesk.telegram_setup.load_config', return_value=config), \
@@ -389,6 +417,18 @@ class TelegramControlTests(unittest.TestCase):
         result = json.loads((self.root / 'telegram/control_status.json').read_text(encoding='utf-8'))
         self.assertEqual(result['state'], 'stopped')
         self.assertFalse(result['trading_enabled'])
+
+    def test_command_connection_is_released_before_next_poll(self):
+        config=dict(chat_id=OWNER,bot_username='SignalDesk_test_bot',bot_id=None)
+        with patch('signaldesk.telegram_setup.load_config',return_value=config), \
+                patch('signaldesk.telegram_setup.load_token',return_value='not-a-real-token'), \
+                patch('signaldesk.telegram_notify.TelegramClient',return_value=self.client), \
+                patch('signaldesk.telegram_poll.PollTransport') as factory:
+            factory.return_value.stats={}
+            code=control.main(['--folder',str(self.folder),'--root',str(self.root),'--once'])
+        self.assertEqual(code,0)
+        self.assertEqual(factory.return_value.close.call_count,2)
+        self.assertEqual(sum(m=='getUpdates' for m,_ in self.client.calls),1)
 
     def test_pairing_change_cannot_replay_another_owners_command_history(self):
         with self.assertRaisesRegex(ValueError, 'PAIRING_BINDING_MISMATCH'):

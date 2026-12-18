@@ -57,7 +57,8 @@ class App(tk.Tk):
         self.payout = tk.StringVar(value='0.92')
         self.status = tk.StringVar(value='Подключите демосчёт Pocket Option или импортируйте CSV.')
         self.live_text = tk.StringVar(value='Pocket Option DEMO · отключено')
-        self.chart_source = tk.StringVar(value='Свечи 1 мин · исторический CSV')
+        self.chart_minutes = tk.IntVar(value=2)
+        self.chart_source = tk.StringVar(value='Свечи 2 мин · исторический CSV')
         self._feed = None
         self._live_state = 'stopped'
         self._live_detail = 'Отключено'
@@ -76,7 +77,7 @@ class App(tk.Tk):
         self.pnl_text = tk.StringVar(value='PnL: $0.00')
         self.closed_text = tk.StringVar(value='Закрыто сделок: 0')
         self.risk_text = tk.StringVar(value='Риск: —')
-        self.chart_caption = tk.StringVar(value='Нет данных · свечи 1 мин')
+        self.chart_caption = tk.StringVar(value='Нет данных · свечи 2 мин')
         self.signal_asset = tk.StringVar(value='Нет данных')
         self.signal = tk.StringVar(value='Загрузите котировки для расчёта.')
         self.analysis_window = None
@@ -222,7 +223,15 @@ class App(tk.Tk):
         self.payout_button.pack(fill='x', pady=5)
         self._label(left, variable=self.closed_text, size=9, color=MUTED, wraplength=205).pack(fill='x', side='bottom', pady=(4, 0))
 
-        self._label(middle, 'ГРАФИК', size=16).pack(fill='x')
+        chart_head = tk.Frame(middle, bg=CARD)
+        chart_head.pack(fill='x')
+        self._label(chart_head, 'ГРАФИК', size=16).pack(side='left')
+        for minutes in (5, 2, 1):
+            tk.Radiobutton(chart_head, text=f'{minutes} мин', value=minutes,
+                           variable=self.chart_minutes, command=self.draw_chart, indicatoron=False,
+                           fg='white', bg='#343A43', selectcolor='#126856', activeforeground='white',
+                           activebackground='#166C60', font=('Segoe UI', 10), relief='flat',
+                           padx=9, pady=4, highlightthickness=0).pack(side='right', padx=2)
         self._label(middle, variable=self.chart_caption, size=10, color=MUTED, wraplength=390).pack(fill='x', pady=(12, 4))
         self.chart = tk.Canvas(middle, bg=CARD, highlightthickness=0, width=360, height=340)
         self.chart.pack(fill='both', expand=True, pady=(6, 10))
@@ -660,21 +669,24 @@ class App(tk.Tk):
         canvas.delete('all')
         asset = self.selected.get()
         is_live = live_asset(asset)
+        period = self.__dict__.get('chart_minutes')
+        minutes = period.get() if period is not None else 1
+        interval = minutes * 60
         if is_live:
-            candles, last = self.live_store.chart(asset)
+            candles, last = self.live_store.chart(asset, interval=interval)
             rows = [last] if last else []
         else:
-            rows = core.recent(self.db, asset, 600)
-            candles = aggregate_candles(rows)[-45:]
+            rows = core.recent(self.db, asset, 600 * minutes)
+            candles = aggregate_candles(rows, interval)[-45:]
         source_label = self.__dict__.get('chart_source')
         if source_label is not None:
-            source_label.set(('Свечи 1 мин · Pocket Option DEMO · ' +
+            source_label.set((f'Свечи {minutes} мин · Pocket Option DEMO · ' +
                               ('онлайн' if self._live_fresh() else 'сохранённые котировки') +
                               '\nUTC · поправка времени источника −2 ч')
-                             if is_live else 'Свечи 1 мин · исторический CSV')
+                             if is_live else f'Свечи {minutes} мин · исторический CSV')
         width, height = max(canvas.winfo_width(), 100), max(canvas.winfo_height(), 100)
         if not rows:
-            self.chart_caption.set((asset or 'Нет данных') + ' · свечи 1 мин')
+            self.chart_caption.set((asset or 'Нет данных') + f' · свечи {minutes} мин')
             empty_text = ('Ожидание первых котировок Pocket Option DEMO.' if is_live else
                           'Нет данных или несколько источников.\nДля графика нужен один источник.')
             canvas.create_text(width // 2, height // 2, text=empty_text, fill=MUTED, font=('Segoe UI', 11), width=max(width-30, 70), justify='center')
@@ -697,12 +709,12 @@ class App(tk.Tk):
             canvas.create_text(right + 6, yy, text=f'{price:.5f}', fill=MUTED, anchor='w', font=('Segoe UI', 8))
         # X positions use real timestamps, so absent minutes remain visible gaps.
         first = candles[0].ts
-        time_span = max(candles[-1].ts - first + 60, 60)
+        time_span = max(candles[-1].ts - first + interval, interval)
         scale = (right - left) / time_span
-        candle_width = min(max(60 * scale * 0.62, 1), 16)
+        candle_width = min(max(interval * scale * 0.62, 1), 16)
 
         def x(ts):
-            return left + (ts - first + 30) * scale
+            return left + (ts - first + interval / 2) * scale
 
         for candle in candles:
             xx = x(candle.ts)

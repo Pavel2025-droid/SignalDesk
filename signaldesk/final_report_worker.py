@@ -24,6 +24,22 @@ STATUS='final_report_status.json'
 STOP='final_report.stop.request'
 
 
+def _background_report(kernel=None):
+    """Best-effort Windows background I/O in this disposable process only."""
+    import ctypes
+    try:
+        if kernel is None:
+            if os.name!='nt':
+                return False
+            kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+        kernel.GetCurrentProcess.restype=ctypes.c_void_p
+        kernel.SetPriorityClass.argtypes=[ctypes.c_void_p,ctypes.c_uint32]
+        kernel.SetPriorityClass.restype=ctypes.c_int
+        return bool(kernel.SetPriorityClass(kernel.GetCurrentProcess(),0x00100000))
+    except (OSError,AttributeError):
+        return False
+
+
 def load_request(folder):
     path=Path(folder)/REQUEST
     if path.stat().st_size>128_000:
@@ -79,6 +95,13 @@ class _Budget:
             elif self.clock()>=self.expires:self.reason='timed_out'
         return self.reason is not None
 
+    def sql_cancelled(self):
+        # _watch checks the stop flag every 100 ms and interrupts SQL. A full
+        # archive scan must not open the same flag file millions of times.
+        if self.reason is None and self.clock()>=self.expires:
+            self.cancelled()
+        return int(self.reason is not None)
+
     def _watch(self):
         while not self.done.wait(.1):
             if self.cancelled():
@@ -121,7 +144,7 @@ def run_report(folder,*,budget_seconds=900,builder=None):
         db=open_readonly(folder/'analysis.sqlite3')
         guard=_Budget(db,folder,key,started,budget_seconds)
         guard.segment_finished_at=finished_at
-        db.set_progress_handler(lambda:int(guard.cancelled()),1000)
+        db.set_progress_handler(guard.sql_cancelled,1000)
         guard.start()
         db.execute('BEGIN')
         db.execute('SELECT name FROM sqlite_master LIMIT 1').fetchone()  # Pin the read snapshot.
@@ -159,4 +182,6 @@ def main(argv=None):
     except (OSError,ValueError,TypeError):return 2
 
 
-if __name__=='__main__':raise SystemExit(main())
+if __name__=='__main__':
+    _background_report()
+    raise SystemExit(main())

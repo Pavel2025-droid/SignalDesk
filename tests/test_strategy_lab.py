@@ -220,6 +220,77 @@ class StrategyLabTests(unittest.TestCase):
         self.add_exit();self.settle()
         self.assertEqual(self.state().execute('SELECT reason FROM evaluations').fetchone()[0],'SOURCE_FORMATION_CHANGED')
 
+    def test_buffered_tick_inserted_after_capture_cannot_replace_the_sealed_entry(self):
+        self.cycle()
+        own=self.state()
+        p=json.loads(own.execute('SELECT payload_json FROM opportunities').fetchone()[0])
+        self.assertEqual(p['formation_snapshot_version'],'sqlite_rowid_highwater_v1')
+        # A collector knows received before the lab forms its signal, but only
+        # flushes that buffered frame to SQLite after the lab's read snapshot.
+        with closing(sqlite3.connect(self.source)) as source, source:
+            source.execute('INSERT INTO quotes VALUES (?,?,?,?,?)',('EURUSD',6000.1,104,'stream',6000.15))
+            self.assertEqual(lab.formation(source,'EURUSD',p['created'])['entry'],104)
+        self.add_exit(103);self.settle()
+        self.assertEqual(own.execute('SELECT status FROM evaluations').fetchone()[0],'RESOLVED')
+        self.assertEqual(own.execute("SELECT outcome FROM strategy_returns WHERE strategy='sma3_10'").fetchone()[0],'WIN')
+        evidence=json.loads(own.execute('SELECT evidence_json FROM outcomes').fetchone()[0])
+        self.assertEqual(evidence['entry'],p['entry'])
+        self.assertEqual(evidence['entry'],102.2)
+
+    def test_late_buffered_closed_bar_tick_does_not_change_known_formation(self):
+        self.cycle()
+        with closing(sqlite3.connect(self.source)) as source, source:
+            source.execute('INSERT INTO quotes VALUES (?,?,?,?,?)',('EURUSD',5998.5,1e9,'stream',5998.7))
+        self.add_exit();self.settle()
+        self.assertEqual(self.state().execute('SELECT status FROM evaluations').fetchone()[0],'RESOLVED')
+
+    def test_watermark_does_not_hide_mutation_of_the_snapshot_anchor(self):
+        self.cycle()
+        with closing(sqlite3.connect(self.source)) as source, source:
+            source.execute('UPDATE quotes SET price=999 WHERE ts=6000')
+        self.add_exit();self.settle();own=self.state()
+        self.assertEqual(own.execute('SELECT reason FROM evaluations').fetchone()[0],'SOURCE_QUOTE_SNAPSHOT_ANCHOR_CHANGED')
+        self.assertEqual(own.execute('SELECT COUNT(*) FROM outcomes').fetchone()[0],0)
+
+    def test_missing_snapshot_anchor_is_rejected(self):
+        self.cycle()
+        with closing(sqlite3.connect(self.source)) as source, source:
+            source.execute('DELETE FROM quotes WHERE ts=6000')
+        self.add_exit();self.settle()
+        self.assertEqual(self.state().execute('SELECT reason FROM evaluations').fetchone()[0],'SOURCE_QUOTE_SNAPSHOT_ANCHOR_CHANGED')
+
+    def test_existing_bar_mutation_has_immutable_diagnostics_and_is_not_relabelled(self):
+        self.cycle()
+        with closing(sqlite3.connect(self.source)) as source, source:
+            source.execute('UPDATE quotes SET price=200 WHERE ts=5999')
+        self.add_exit();self.settle();own=self.state()
+        code,raw=own.execute('SELECT code,details_json FROM formation_diagnostics').fetchone()
+        self.assertEqual(code,'CLOSED_BAR_EVIDENCE_CHANGED')
+        self.assertEqual(json.loads(raw)['changed_bar_minutes'],[5940])
+        with self.assertRaises(sqlite3.IntegrityError):
+            own.execute("UPDATE formation_diagnostics SET code='ignored'")
+        own.rollback()
+        with closing(sqlite3.connect(self.source)) as source, source:
+            source.execute('UPDATE quotes SET price=? WHERE ts=5999',(102.059,))
+        self.settle()
+        self.assertEqual(own.execute('SELECT status FROM evaluations').fetchone()[0],'REJECTED')
+        self.assertEqual(own.execute('SELECT COUNT(*) FROM strategy_returns').fetchone()[0],0)
+        metrics=lab.build_metrics(own,6070)
+        self.assertEqual(metrics['formation_rejection_diagnostics'],{'CLOSED_BAR_EVIDENCE_CHANGED':1})
+
+    def test_legacy_received_time_receipt_keeps_strict_replay_without_relabelling(self):
+        self.cycle();own=self.state()
+        p=json.loads(own.execute('SELECT payload_json FROM opportunities').fetchone()[0])
+        p.pop('quote_snapshot');p.pop('formation_snapshot_version')
+        own.execute('DROP TRIGGER opportunities_no_update')
+        own.execute('UPDATE opportunities SET payload_json=?,payload_sha256=?',(lab._json(p),lab._hash(p)));own.commit()
+        with closing(sqlite3.connect(self.source)) as source, source:
+            source.execute('INSERT INTO quotes VALUES (?,?,?,?,?)',('EURUSD',6000.1,104,'stream',6000.15))
+        self.add_exit();self.settle()
+        self.assertEqual(own.execute('SELECT reason FROM evaluations').fetchone()[0],'SOURCE_FORMATION_CHANGED')
+        self.assertEqual({r[0] for r in own.execute('SELECT code FROM formation_diagnostics')},
+                         {'ENTRY_PRICE_CHANGED','ENTRY_TIMESTAMP_CHANGED','ENTRY_RECEIPT_TIME_CHANGED'})
+
     def test_source_file_replacement_halts_instead_of_joining_another_source(self):
         self.cycle()
         replacement=self.folder/'replacement.sqlite3'
@@ -411,6 +482,19 @@ class StrategyMetricsTests(unittest.TestCase):
         self.assertLessEqual(len(row['equity_curve']),300)
         self.assertAlmostEqual(row['max_drawdown_units_by_due'],1)
         self.assertAlmostEqual(row['equity_curve'][-1]['cumulative_units'],919)
+
+    def test_many_assets_in_one_minute_are_one_time_group_not_independent_trials(self):
+        self.insert(1,6060,{name:.92 for name in lab.ALL_RULES})
+        self.insert(2,6061,{name:-1 for name in lab.ALL_RULES})
+        self.insert(3,6120,{name:.92 for name in lab.ALL_RULES})
+        metrics=lab.build_metrics(self.db,6200)
+        row=metrics['strategies']['sma3_10']
+        self.assertEqual(row['n_opportunities'],3)
+        self.assertEqual((row['formation_minutes'],row['formation_hours'],row['formation_days']),(2,1,1))
+        self.assertFalse(metrics['independence_claim'])
+        report=lab.render_report({'state':'ready'},metrics)
+        self.assertIn('2 минутных групп',report)
+        self.assertIn('не оценка числа независимых',report)
 
     def test_equal_counts_with_different_keys_or_bindings_are_not_same_cohort(self):
         for name in lab.ALL_RULES:

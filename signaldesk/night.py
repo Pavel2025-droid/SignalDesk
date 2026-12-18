@@ -32,6 +32,7 @@ from .staking import ProgressionPlan, PROGRESSION_STAKES, LEGACY_PROGRESSION_STA
 MOSCOW = timezone(timedelta(hours=3))
 POOL = ('EURUSD_otc', 'GBPUSD_otc', 'USDJPY_otc', 'EURUSD', 'GBPUSD', 'USDJPY')
 DEMO_STAKES = (1, 10, 20)
+COLLECTOR_KEEPALIVE_SECONDS = 20
 
 
 class FrameIdleError(live.TransportError):
@@ -376,6 +377,11 @@ class NightSession:
         self.trading_halted = False
         self.socket = None
         self.state = 'starting'
+        from .execution_status import current_process_created_at
+        self.process_started_at = current_process_created_at()
+        self.collector_link = dict(connections=0,keepalives_sent=0,last_peer_close=None,
+                                   last_disconnect_seconds=None,engine_pings=0)
+        self._link_start = None
         self.schema = {}
         self._last_checkpoint = 0
         self.clock_monitor = ClockMonitor()
@@ -799,7 +805,8 @@ class NightSession:
                  'quotes_inserted_this_run':self.research.total_quotes,
                  'orders':{s:{'count':n,'profit':p}for s,n,p in rows},
                  'trading_halted':self.trading_halted or staking['blocked'],'deadline_utc':self.deadline,
-                 'pid':os.getpid(),'max_orders':self.max_trades,'stake':self.stake,'horizon':60,
+                 'pid':os.getpid(),'process_started_at':self.process_started_at,
+                 'max_orders':self.max_trades,'stake':self.stake,'horizon':60,
                  'min_payout':self.min_payout,
                  'external_source':str(self.execution_source) if self.execution_source is not None else None,
                  'quotes_enabled':self.quotes_enabled,
@@ -810,10 +817,31 @@ class NightSession:
                                   max_entry_delay_seconds=self.max_entry_delay,
                                   expiry_basis='forecast_created_plus_60_vs_order_attempt_plus_60',
                                   no_trade_counts=dict(self.execution_counts),last_risk=self.last_risk)}
+        if self._managed_collector():
+            summary['collector_connection']=dict(self.collector_link,
+                connected_seconds=(round(max(0,time.monotonic()-self._link_start),1)
+                    if self._link_start is not None else None))
         atomic_json(self.research.folder/'status.json',summary)
         atomic_json(self.research.folder/'summary.json',summary)
         self._last_checkpoint=now
         return summary
+
+    def _managed_collector(self):
+        return (self.defer_final_report and self.quotes_enabled and self.max_trades==0
+                and not self.allow_demo_orders and self.execution_source is None)
+
+    def _read_collector(self):
+        # Single reader. Keep the peer's numeric status, never its free-form
+        # reason, credentials or message contents. recv() hides close frames.
+        op,raw=self.socket.recv_data()
+        if op==websocket.ABNF.OPCODE_CLOSE:
+            self.collector_link['last_peer_close']=int.from_bytes(raw[:2],'big') if len(raw)>=2 else None
+            raise SocketEofError()
+        if op==websocket.ABNF.OPCODE_TEXT:
+            return raw.decode('utf-8') if isinstance(raw,bytes) else raw
+        if op==websocket.ABNF.OPCODE_BINARY:
+            return raw
+        raise live.ProtocolError()
 
     def session(self):
         from .subscription_schedule import ACTION_INTERVAL,prioritize_subscriptions,receive_timeout
@@ -829,6 +857,12 @@ class NightSession:
         decoder=Decoder();authenticated=False;namespace=sent_auth=False
         subscribed=set();actions=deque();next_action=0;next_history=0;history_requested=set()
         buffer=[];last_flush=time.monotonic();started=last_frame=time.monotonic()
+        managed=self._managed_collector()
+        if managed:
+            self._link_start=started
+            self.collector_link.update(connections=self.collector_link['connections']+1,
+                                       keepalives_sent=0,engine_pings=0)
+        next_keepalive=None
         last_maintenance=0
         last_fresh_quote=started
         try:
@@ -838,6 +872,13 @@ class NightSession:
                 if mono-last_frame>40:raise FrameIdleError()
                 if authenticated and self.quotes_enabled and subscribed and mono-last_fresh_quote>45:raise QuoteIdleError()
                 if authenticated:
+                    # The DEMO client uses an additional empty application
+                    # heartbeat. It cannot stand in for frames, ticks or auth.
+                    if managed and next_keepalive is not None and mono>=next_keepalive:
+                        self.socket.settimeout(.25)
+                        self.socket.send('42["ps"]')
+                        self.collector_link['keepalives_sent']+=1
+                        next_keepalive=time.monotonic()+COLLECTOR_KEEPALIVE_SECONDS
                     if self.quotes_enabled and self.catalog and not actions and not subscribed:
                         actions=deque(prioritize_subscriptions(s for s,a in self.catalog.items()if a['available']))
                     if self.quotes_enabled and actions and mono>=next_action:
@@ -868,18 +909,22 @@ class NightSession:
                     self.clock_monitor.poll(self.research.db,now,self.research.event)
                     if shutil.disk_usage(self.research.folder).free<2*1024**3:raise OSError('disk space')
                 self.socket.settimeout(receive_timeout(time.monotonic(),next_action,bool(actions) and self.quotes_enabled))
-                try:data=self.socket.recv()
+                try:data=self._read_collector() if managed else self.socket.recv()
                 except websocket.WebSocketTimeoutException:continue
                 if not data:raise SocketEofError()
                 last_frame=time.monotonic()
                 if isinstance(data,str):
                     if data.startswith('0{')and not namespace:self.socket.send('40');namespace=True
                     elif data.startswith('40')and namespace and not sent_auth:self.socket.send(config.auth);sent_auth=True
-                    elif data=='2':self.socket.send('3')
+                    elif data=='2':
+                        self.socket.send('3')
+                        if managed:self.collector_link['engine_pings']+=1
                     elif data.startswith('44'):raise live.AuthError()
                 for event,payload in decoder.feed(data):
                     if event in ('errorauth','failauth'):raise live.AuthError()
-                    if event=='successauth':authenticated=True;self.state='authenticated'
+                    if event=='successauth':
+                        if managed and not authenticated:next_keepalive=time.monotonic()+1
+                        authenticated=True;self.state='authenticated'
                     self.handle(event,payload,time.time())
                     if not authenticated:continue
                     if self.quotes_enabled and event=='updateAssets':
@@ -896,8 +941,19 @@ class NightSession:
                                 self.latest[q['asset']]=q;self.state='collecting'
                                 if abs(time.time()-q['ts'])<=10:last_fresh_quote=time.monotonic()
         finally:
-            if self.quotes_enabled and buffer:self.research.add(buffer,time.time())
-            self.socket.close(timeout=0);self.socket=None
+            try:
+                if self.quotes_enabled and buffer:self.research.add(buffer,time.time())
+            finally:
+                connection,self.socket=self.socket,None
+                if managed:
+                    self.collector_link['last_disconnect_seconds']=round(max(0,time.monotonic()-started),1)
+                    self._link_start=None
+                try:
+                    connection.close(timeout=0)
+                finally:
+                    # A received CLOSE can mark the client disconnected before
+                    # close() runs, so always release its OS socket as well.
+                    if managed:connection.shutdown()
 
     def run(self):
         failures=0

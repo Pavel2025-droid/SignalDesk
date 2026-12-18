@@ -153,10 +153,14 @@ def rank_candidates(source_db, now, *, min_payout=92.0, min_samples=30,
     if not eligible:
         return []
     try:
+        # A valid 60-second horizon cannot end before its creation window.
+        # Give prediction_due(status,due) a lower bound as well as an upper
+        # bound. Keep the exact creation and horizon checks, including epsilon.
+        start = now-window_seconds
         rows = source_db.execute('''SELECT asset,outcome FROM predictions
-            WHERE model=? AND status='CLOSED' AND created>=? AND created<=? AND due<=?
+            WHERE model=? AND status='CLOSED' AND created>=? AND created<=? AND due>=? AND due<=?
                 AND ABS((due-created)-60)<=0.000001
-            ORDER BY created DESC,id DESC''', (MODEL, now-window_seconds, now, now)).fetchall()
+            ORDER BY created DESC,id DESC''', (MODEL, start, now, start, now)).fetchall()
     except sqlite3.OperationalError:
         return []
     histories = {}

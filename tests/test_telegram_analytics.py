@@ -110,6 +110,44 @@ class TelegramAnalyticsTests(unittest.TestCase):
         self.forecast(source='other-source')
         with self.ledger:self.ledger.execute('INSERT INTO deliveries VALUES (?,?,?,?,?,?,NULL)',('urgent',self.key,'[]',1001,'SENT',777))
         self.cycle();m=self.metrics();self.assertEqual(m['coverage']['total'],0);self.assertEqual(m['delivery_attempts'],{'SENT':1})
+        self.assertEqual(m['sent_without_prediction_24h'],1)
+        self.cycle(now=90000.)
+        self.assertEqual(self.metrics()['sent_without_prediction_24h'],0)
+
+    def test_durable_observations_service_and_unclassified_messages_do_not_invent_forecasts(self):
+        self.forecast(created=1000.)
+        from signaldesk.delivery_limits import MultiPairLimiter
+        limiter=MultiPairLimiter(self.ledger)
+        self.assertTrue(limiter.reserve_urgent('urgent:real','EURUSD',900,1001.1))
+        with self.ledger:
+            self.ledger.execute('CREATE TABLE notice_dispatch(id PRIMARY KEY,status,claimed,sent_at,retry_at,message_id,code)')
+            for batch,status in [('urgent:real','SENT'),('urgent:prefix_only','SENT'),('service-looking','SENT'),('urgent:unknown','UNKNOWN')]:
+                self.ledger.execute('INSERT INTO deliveries VALUES (?,?,?,?,?,?,NULL)',(batch,self.key,'[]',1001.,status,777))
+            for key,at,status,message in [('notice',1002.,'SENT',99),('future',1200.,'SENT',100),('ambiguous',1002.,'UNKNOWN',None)]:
+                self.ledger.execute('INSERT INTO notice_dispatch VALUES (?,?,?,?,?,?,NULL)',(key,status,at,at,None,message))
+        self.cycle();metrics=self.metrics();categories=metrics['message_categories_24h']
+        self.assertEqual((categories['acknowledged'],categories['forecast'],categories['emergency_observation'],categories['unknown']),(4,1,1,2))
+        self.assertEqual(metrics['coverage']['total'],1)
+        self.assertEqual(metrics['windows']['24h']['n'],1)
+        self.assertEqual(metrics['service_dispatch_24h']['acknowledged'],1)
+        self.assertIn('all_sources',metrics['service_dispatch_24h']['scope'])
+        report=(self.folder/'telegram_analytics/report.md').read_text(encoding='utf-8')
+        self.assertIn('наблюдения о скачке — 1',report)
+        self.assertIn('неустановленный тип — 2',report)
+
+    def test_category_migration_is_bounded_and_preserves_audited_outcomes(self):
+        self.forecast();self.cycle();before=self.metrics()['windows']['24h']
+        audit_path=self.folder/'telegram_analytics/audit.sqlite3'
+        with closing(sqlite3.connect(audit_path)) as db,db:
+            db.execute('DELETE FROM attempt_categories')
+            for i in range(3):
+                db.execute('INSERT INTO attempts VALUES (?,?,?,?,?,?,?,?,?,?)',(10+i,'legacy'+str(i),1001.,'SENT',900+i,'[]','legacy',None,None,None))
+        self.cycle(batch_size=1)
+        with closing(sqlite3.connect(audit_path)) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM attempt_categories').fetchone()[0],1)
+        metrics=self.metrics()
+        self.assertEqual(metrics['message_categories_24h']['unknown'],3)
+        self.assertEqual(metrics['windows']['24h'],before)
 
     def test_batch_resume_and_repeat_are_exactly_once(self):
         for pid in range(1,4):self.forecast(pid,created=1000.+pid*120)

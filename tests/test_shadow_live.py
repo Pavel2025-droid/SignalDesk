@@ -293,22 +293,68 @@ class LiveShadowTests(unittest.TestCase):
         self.assertEqual(observed,set(range(1,121)))
 
     def test_explicit_background_budget_gives_more_opportunity_without_relaxing_timeliness(self):
-        def clock():
-            ticks[0]+=.09
-            return ticks[0]
+        # Model a fixed amount of feature work. Time is not proportional to
+        # the number of deadline probes made by a particular implementation.
+        real=sl._formation
+        def formation(*args):
+            ticks[0]+=.4
+            return real(*args)
         ticks=[0.]
-        result=self.capture(monotonic=clock)
-        self.assertEqual(result['captured'],0)
-        self.assertIn('CAPTURE_BUDGET_EXCEEDED',result['skipped'])
-        ticks[0]=0.
-        sl._MODELS.clear()
-        result=self.capture(monotonic=clock,budget_seconds=1.5)
+        with patch.object(sl,'_formation',side_effect=formation):
+            result=self.capture(monotonic=lambda:ticks[0])
+            self.assertEqual(result['captured'],0)
+            self.assertIn('CAPTURE_BUDGET_EXCEEDED',result['skipped'])
+            ticks[0]=0.
+            sl._MODELS.clear()
+            result=self.capture(monotonic=lambda:ticks[0],budget_seconds=1.5)
         self.assertEqual(result['captured'],1,result)
         self.assertEqual(result['work_budget_seconds'],1.5)
         late=sl.capture_batch(self.db,self.folder,[self.forecast],self.now,
                               wall_clock=lambda:self.now+6,budget_seconds=1.5,monotonic=lambda:0.)
         self.assertEqual(late['captured'],0)
         self.assertEqual(late['skipped'],{'LATE_OR_FUTURE_CAPTURE':1})
+
+    def test_dense_history_seeks_keep_causal_edges_without_scanning_every_tick(self):
+        for offset in range(10,0,-1):
+            minute=BASE-offset*60
+            close=1+(10-offset)*.001
+            self.db.executemany('INSERT INTO quotes VALUES (?,?,?,?,?,?)',
+                [(self.asset,minute+2+i*.1,close-.0001,'stream',minute+2+i*.1,minute+2+i*.1)
+                 for i in range(400)])
+            # Invalid, historical and future-received edges must be skipped
+            # with the same causal filter as the previous full-window read.
+            self.db.executemany('INSERT INTO quotes VALUES (?,?,?,?,?,?)',[
+                (self.asset,minute+.1,float('inf'),'stream',minute+.1,minute+.1),
+                (self.asset,minute+58,99.,'stream',minute+64,minute+58),
+                (self.asset,minute+59,99.,'history',minute+59,minute+59),
+                (self.asset,minute+59.5,99.,'stream',self.now+1,minute+59.5)])
+        self.db.commit()
+        steps=[0]
+        def count():
+            steps[0]+=1
+            return 0
+        self.db.set_progress_handler(count,1)
+        try:
+            # Reference the complete former window, independently of the
+            # replacement query layout. Compare identical supporting edges.
+            raw=self.db.execute("SELECT ts,price,received FROM quotes WHERE asset=? AND kind='stream' "
+                                'AND ts>=? AND ts<? ORDER BY ts LIMIT 20001',
+                                (self.asset,BASE-600,BASE)).fetchall()
+            old_steps=steps[0]
+            valid=[q for q in raw if all(sl._number(v) for v in q) and q[1]>0
+                   and q[0]<=q[2]<=self.now and q[2]-q[0]<=5]
+            expected=[]
+            for i in range(1,11):
+                bucket=[q for q in valid if BASE-i*60<=q[0]<BASE-(i-1)*60]
+                expected.append((bucket[0],bucket[-1]))
+            steps[0]=0
+            x,proof,previous,received,edges=sl._formation(self.db,self.forecast,lambda:None)
+            self.assertEqual(edges,expected)
+            self.assertEqual(proof['formation_closes_10'],[1+(9-i)*.001 for i in range(10)])
+            self.assertLess(steps[0],old_steps//4)
+        finally:
+            self.db.set_progress_handler(None,0)
+        self.assertEqual(self.capture()['captured'],1)
 
     def test_daemon_uses_extended_budget_while_the_producer_only_enqueues(self):
         fake=unittest.mock.Mock()

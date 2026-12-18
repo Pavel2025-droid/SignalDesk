@@ -361,6 +361,25 @@ class SelectionTests(unittest.TestCase):
         self.assertIn('EURUSD', self.policy.snapshot(self.now)['banned'])
         self.assertEqual(len(self.policy.snapshot(self.now)['slots']), 2)
 
+    def test_selection_bounds_due_index_without_losing_window_boundary(self):
+        self.source.execute('CREATE INDEX prediction_due ON predictions(status,due)')
+        self.asset('EURUSD', wins=29, n=29)
+        self.prediction('EURUSD', created=self.now-7200, due=self.now-7140-.0000005)
+        self.prediction('EURUSD', created=self.now-7201, outcome='LOSS')
+        self.source.executemany("INSERT INTO predictions(asset,model,created,due,status,outcome) "
+                                "VALUES ('EURUSD',?, ?, ?, 'CLOSED','LOSS')",
+                                [(MODEL,-10000-i,-9940-i) for i in range(12000)])
+        # A full scan of all closed rows has no place in a two-hour poll.
+        work=[0]
+        def progress():
+            work[0]+=1
+            return int(work[0]>100)
+        self.source.set_progress_handler(progress,100)
+        rows=rank_candidates(self.source,self.now)
+        self.source.set_progress_handler(None,0)
+        self.assertEqual([(r['wins'],r['n']) for r in rows],[(30,30)])
+        self.assertLessEqual(work[0],100)
+
     def test_only_closed_due_model_window_and_sixty_seconds_count(self):
         self.asset('EURUSD', wins=29, n=29)
         cases = [dict(created=self.now+1), dict(created=self.now-1, due=self.now+59),

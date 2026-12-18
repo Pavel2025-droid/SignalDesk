@@ -149,6 +149,7 @@ class ControlWorker:
         self.state.mkdir(parents=True, exist_ok=True)
         _control_storage(self.folder, self.root)
         self.client, self.owner_id, self.bot_username, self.clock = client, owner_id, bot_username, clock
+        self.poll_transport = None
         self.db = sqlite3.connect(self.state / 'control.sqlite3', timeout=1)
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -192,6 +193,8 @@ class ControlWorker:
                      manual_pause=read_manual_pause(self.root, self.clock())['paused'])
         if code:
             value['error_code'] = _safe_code(code)
+        if self.poll_transport is not None:
+            value['command_poll'] = dict(self.poll_transport.stats)
         atomic_json(self.state / STATUS, value)
         return value
 
@@ -298,6 +301,11 @@ class ControlWorker:
             if isinstance(sample, dict):
                 lines.append(f"Последние {key}: {_count(sample.get('n'))} исходов, {_count(sample.get('wins'))} WIN; EV {_fmt(sample.get('unit_ev'))}.")
         lines.append('Это условный результат прогнозов, не прибыль счёта. ACK не доказывает получение на телефоне.')
+        from .health import message_inventory,message_lines
+        service=metrics.get('service_dispatch_24h')
+        service=(service.get('acknowledged') if isinstance(service,dict) and
+                 service.get('scope')=='notice_dispatch_all_sources_not_attributed_to_this_analysis' else None)
+        lines.extend(message_lines(message_inventory(metrics),service if type(service) is int and service>=0 else None))
         return '\n'.join(lines)
 
     def _report(self, now):
@@ -362,6 +370,22 @@ class ControlWorker:
         lines.append('Это прошлые результаты; автоматический выбор лучших групп не выполняется.')
         return '\n'.join(lines)
 
+    def _selection_summary(self, now):
+        from .health import count, fresh, moment, obj
+        from .signal_receipts import source_key
+        value = _read(self.state / 'selection_status.json') or {}
+        data = obj(value.get('candidate_admission'))
+        tested, passed, rejected = (count(data.get(k)) for k in ('candidates_tested','admitted','rejected'))
+        if (value.get('source_key') != source_key(self.folder/'analysis.sqlite3')
+                or not fresh(moment(value.get('at_utc')), now) or not fresh(data.get('as_of'),now)
+                or data.get('reason_codes') or None in (tested,passed,rejected) or passed+rejected != tested):
+            return 'Нет свежего среза отбора новых серий.'
+        text = f'Новые серии. Рассмотрено {tested}, прошли первый отбор {passed}.'
+        ev = count(obj(data.get('reason_counts')).get('ADMISSION_NON_POSITIVE_ADJUSTED_EV'))
+        if ev and ev <= rejected:
+            text += f' Из-за неположительной нижней оценки EV отклонено {ev}.'
+        return text
+
     def _reply(self, command, now):
         if command in ('help', 'start'):
             return HELP
@@ -391,11 +415,15 @@ class ControlWorker:
         age = now - stamp if stamp is not None else None
         state = _safe_code(quote.get('state'), 'unknown')
         pause = read_manual_pause(self.root, now)
-        return '\n'.join(['SignalDesk: аналитический режим, торговля выключена.',
+        from .execution_status import snapshot as execution_snapshot
+        execution=execution_snapshot(self.root,now)
+        return '\n'.join(['SignalDesk: сбор и аналитика; заявки сборщика выключены.',
+            'Отдельный DEMO-исполнитель: '+_safe_code(execution.get('state'))+' / '+_safe_code(execution.get('reason'))+'.',
             f"Котировки: {state}; свежих {_count(quote.get('fresh_assets'))} / {_count(quote.get('available'))}; возраст статуса {_fmt(age, 1)} с.",
             f"Ручная пауза сигналов: {'да' if pause['paused'] else 'нет'}.",
             f"Обучение: {_count(learning.get('successful_fits'))} циклов.",
-            f"Архив: {_count(archive.get('processed_frozen'))} / {_count(archive.get('frozen_total'))}."])
+            f"Архив: {_count(archive.get('processed_frozen'))} / {_count(archive.get('frozen_total'))}.",
+            self._selection_summary(now)])
 
     def _apply(self, update_id, command, message_at, now):
         if command not in ('pause', 'resume'):
@@ -516,7 +544,7 @@ def main(argv=None):
     parser.add_argument('--folder', type=Path, required=True)
     parser.add_argument('--root', type=Path)
     parser.add_argument('--deadline', type=float)
-    parser.add_argument('--interval', type=float, default=2)
+    parser.add_argument('--interval', type=float, default=5)
     parser.add_argument('--once', action='store_true')
     args = parser.parse_args(argv)
     from .telegram_setup import load_config, load_token
@@ -541,16 +569,24 @@ def main(argv=None):
     if not lock.acquire():
         return 0
     worker = None
+    transport = None
     try:
+        from .telegram_poll import PollTransport
+        transport = PollTransport()
         config = load_config()
-        worker = ControlWorker(args.folder, root, TelegramClient(load_token(), timeout=3),
+        worker = ControlWorker(args.folder, root, TelegramClient(load_token(), timeout=3, opener=transport),
                                config['chat_id'], bot_username=config['bot_username'], bot_id=config['bot_id'])
+        worker.poll_transport = transport
         monotonic_deadline = time.monotonic() + min(86400, max(0, deadline - time.time()))
         while time.time() < deadline and time.monotonic() < monotonic_deadline and not (state / STOP).exists():
             try:
                 worker.poll()
             except Exception as error:
                 worker._status('unavailable', code=_safe_code(getattr(error, 'code', None), 'CONTROL_POLL_UNAVAILABLE'))
+            finally:
+                # The monitored network drops idle command connections. Never
+                # carry a socket across the sleep and never replay a request.
+                transport.close()
             if args.once:
                 break
             until = min(monotonic_deadline, time.monotonic() + args.interval)
@@ -563,6 +599,8 @@ def main(argv=None):
             state='unavailable', error_code='CONTROL_CONFIG_OR_STORAGE_UNAVAILABLE', trading_enabled=False))
         return 1
     finally:
+        if transport is not None:
+            transport.close()
         if worker is not None:
             worker.close()
         lock.close()

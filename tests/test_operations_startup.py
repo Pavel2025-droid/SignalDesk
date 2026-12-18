@@ -49,6 +49,22 @@ class OperationsTests(unittest.TestCase):
         self.assertFalse(s['services']['quotes']['healthy'])
         self.assertEqual(s['services']['telegram']['details']['error_code'],'STATUS_TOO_LARGE')
 
+    def test_expired_demo_intent_is_published_as_inactive_without_rewriting_it(self):
+        execution=self.root/'analysis/executor';execution.mkdir()
+        pointer=self.root/'active_demo_session.json'
+        pointer.write_text(json.dumps(dict(mode='GUARDED_DEMO_AUTOTRADE',trading_enabled=True,
+            folder=str(execution.resolve()),execution_source=str(self.folder.resolve()),
+            resumed_at=datetime.fromtimestamp(1000,timezone.utc).isoformat(),deadline_utc=1900,
+            max_trades=100,executor_pid=1234)),encoding='utf-8')
+        before=pointer.read_bytes()
+        result=operations.monitor_cycle(self.folder,self.root,now=self.now)
+        self.assertEqual(result['demo_execution']['state'],'expired')
+        self.assertFalse(result['demo_execution']['active'])
+        self.assertIn('DEMO_EXECUTION_NOT_ACTIVE',{row['code'] for row in result['issues']})
+        published=json.loads((self.folder/'operations/status.json').read_text(encoding='utf-8-sig'))
+        self.assertFalse(published['demo_execution']['active'])
+        self.assertEqual(before,pointer.read_bytes())
+
     def test_health_record_keeps_large_analytics_in_separate_metric_files(self):
         metrics=self.folder/'telegram_analytics/metrics.json'
         metrics.write_text(json.dumps(dict(windows={},pair_hours=['x'*1000]*1500)))

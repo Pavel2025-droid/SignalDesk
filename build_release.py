@@ -26,6 +26,7 @@ ROOT_FILES = (
     'LEARNING_RU.md',
     'ARCHIVE_AUDIT_RU.md', 'VALIDATION_OPERATIONS_RU.md', 'setup_autostart.ps1',
     'SIGNAL_ANALYTICS_RU.md',
+    'RUNTIME_DATA_QUALITY_RU.md',
 )
 
 # Personal journal snapshots are optional. A fresh source checkout is installable

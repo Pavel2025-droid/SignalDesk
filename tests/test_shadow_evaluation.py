@@ -277,6 +277,19 @@ class DiagnosticMetricsTests(unittest.TestCase):
         self.assertEqual(len(result['models']),2)
         self.assertTrue(result['strata_are_descriptive_not_model_selection'])
 
+    def test_model_provenance_neither_scans_nor_uses_out_of_window_receipts(self):
+        self.insert(1,created=self.now-604801,model='same')
+        self.insert(2,created=self.now-604800,model='same')
+        self.insert(3,created=self.now,model='same')
+        statements=[]
+        self.db.set_trace_callback(statements.append)
+        result=evaluation.build_metrics(self.db,self.now)
+        self.assertEqual(result['models'][0]['provenance']['receipt_id'],2)
+        self.assertEqual(result['models'][0]['summary']['n'],2)
+        lookups=[q.lower() for q in statements if 'receipt_hash,payload_json' in q.lower()]
+        self.assertEqual(len(lookups),1)
+        self.assertIn('where receipt_id=',lookups[0])
+
     def test_group_and_model_display_caps_preserve_full_totals(self):
         for i in range(105):self.insert(i+1,model='model'+str(i),asset='ASSET'+str(i))
         result=evaluation.build_metrics(self.db,self.now)
@@ -287,6 +300,113 @@ class DiagnosticMetricsTests(unittest.TestCase):
         self.assertEqual(result['strata']['asset']['groups_total'],105)
         self.assertTrue(result['strata']['asset']['truncated'])
         self.assertEqual(len(result['strata']['asset']['groups']),evaluation.MAX_GROUPS)
+
+
+
+    def test_compact_week_calculates_same_metrics_and_leaves_no_snapshot(self):
+        for i in range(510):
+            self.insert(i+1,created=self.now-[100,100,4600,55000,604800,604801,-1][i%7],
+                        asset='PAIR'+str(i%40)+('_otc' if i%2 else ''),model='m'+str(i%49),
+                        y=i%2,payout=72+i%21,tie=i%11==0,selected=i%3==0,probability=(i%21)/20)
+        self.db.execute("INSERT INTO evaluation_records VALUES (888,'f','{}',0,'m','A','REJECTED','GAP','{}',0)")
+        before=self.db.total_changes
+        expected=evaluation.build_metrics(self.db,self.now)
+        queries=[]
+        self.db.set_trace_callback(queries.append)
+        actual=evaluation.build_metrics(self.db,self.now,compact=True)
+        def rounded(value):
+            if isinstance(value,dict):return {k:rounded(v) for k,v in value.items()}
+            if isinstance(value,list):return [rounded(x) for x in value]
+            return round(value,10) if type(value) is float else value
+        self.assertEqual(rounded(actual),rounded(expected))
+        self.assertEqual(self.db.total_changes,before)
+        self.assertEqual(sum('FROM main.outcomes' in q for q in queries),1)
+        self.assertFalse(self.db.execute("SELECT 1 FROM sqlite_temp_master WHERE name='sd_week'").fetchall())
+
+    def test_only_the_workers_temporary_cache_is_adjusted(self):
+        size=self.db.execute('PRAGMA main.cache_size').fetchone()
+        evaluation._configure_metrics_cache(self.db)
+        self.assertEqual(self.db.execute('PRAGMA temp.cache_size').fetchone(),(-24576,))
+        self.assertEqual(self.db.execute('PRAGMA main.cache_size').fetchone(),size)
+
+    def test_coverage_index_avoids_payload_reads_without_changing_metrics(self):
+        self.insert(1)
+        self.db.execute("INSERT INTO evaluation_records VALUES (888,'f',?,0,'m','A','REJECTED','GAP','{}',0)",
+                        ('x'*200000,))
+        self.db.execute("INSERT INTO evaluation_records VALUES (889,'f',?,0,'m','A','PENDING','WAIT','{}',0)",
+                        ('x'*200000,))
+        expected=evaluation.build_metrics(self.db,self.now)
+        evaluation._metrics_indexes(self.db,lambda:None)
+        plan=self.db.execute("EXPLAIN QUERY PLAN SELECT reason,COUNT(*) FROM evaluation_records "
+            "WHERE status<'RESOLVED' OR status>'RESOLVED' GROUP BY reason").fetchall()
+        self.assertTrue(any('COVERING INDEX evaluation_reason_counts' in row[3] for row in plan),plan)
+        self.assertEqual(evaluation.build_metrics(self.db,self.now),expected)
+
+    def test_interrupted_coverage_index_is_atomic_and_retryable(self):
+        for i in range(250):self.insert(i+1)
+        self.db.commit()
+        calls=[0]
+        def cancel_sql():
+            calls[0]+=1
+            return int(calls[0]>4)
+        self.db.set_progress_handler(cancel_sql,100)
+        try:
+            with self.assertRaises(sqlite3.OperationalError):
+                evaluation._metrics_indexes(self.db,lambda:None)
+        finally:
+            self.db.set_progress_handler(None,0)
+        self.assertFalse(self.db.execute("SELECT 1 FROM sqlite_master WHERE name='evaluation_reason_counts'").fetchone())
+        evaluation._metrics_indexes(self.db,lambda:None)
+        self.assertEqual(evaluation.build_metrics(self.db,self.now)['coverage']['total'],250)
+
+    def test_cancellation_releases_compact_snapshot(self):
+        self.insert(1)
+        def stop():
+            if self.db.execute("SELECT 1 FROM sqlite_temp_master WHERE name='sd_week'").fetchone():
+                raise TimeoutError
+        with self.assertRaises(TimeoutError):
+            evaluation.build_metrics(self.db,self.now,stop,compact=True)
+        self.assertEqual(evaluation.build_metrics(self.db,self.now,compact=True)['windows']['7d']['n'],1)
+
+
+class StopBudgetTests(unittest.TestCase):
+    def test_sql_deadline_is_not_throttled(self):
+        from unittest.mock import Mock,patch
+        flag=Mock()
+        flag.exists.return_value=False
+        with patch.object(evaluation.time,'monotonic',return_value=15.) as clock:
+            budget=evaluation._Budget(flag,.01)
+            for _ in range(1000):
+                self.assertFalse(budget.cancelled())
+            self.assertEqual(flag.exists.call_count,1)
+            clock.return_value=15.011
+            self.assertTrue(budget.cancelled())
+            self.assertEqual(budget.reason,'SHADOW_EVALUATION_BUDGET_EXCEEDED')
+
+    def test_stop_request_rechecked_during_sql_and_latched(self):
+        from unittest.mock import Mock,patch
+        flag=Mock()
+        flag.exists.return_value=False
+        with patch.object(evaluation.time,'monotonic',return_value=12.) as clock:
+            budget=evaluation._Budget(flag,15)
+            self.assertFalse(budget.cancelled())
+            flag.exists.return_value=True
+            clock.return_value=12.051
+            self.assertTrue(budget.cancelled())
+            flag.exists.return_value=False
+            with self.assertRaises(evaluation._Cancelled):budget.check()
+            self.assertEqual(budget.reason,'SHADOW_EVALUATION_STOP_REQUESTED')
+
+    def test_explicit_stop_check_before_write_is_immediate(self):
+        from unittest.mock import Mock,patch
+        flag=Mock()
+        flag.exists.return_value=False
+        with patch.object(evaluation.time,'monotonic',return_value=58.):
+            budget=evaluation._Budget(flag,15)
+            self.assertFalse(budget.cancelled())
+            flag.exists.return_value=True
+            with self.assertRaises(evaluation._Cancelled):budget.check()
+            self.assertEqual(budget.reason,'SHADOW_EVALUATION_STOP_REQUESTED')
 
 
 if __name__=='__main__':unittest.main()

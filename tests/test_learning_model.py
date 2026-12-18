@@ -30,6 +30,32 @@ def train(rows):
 
 
 class LearningModelTests(unittest.TestCase):
+    def test_temporal_exposure_does_not_count_correlated_assets_as_independent_minutes(self):
+        result=train(samples(2400,assets=40,step=60))
+        self.assertEqual(result['state'],'trained')
+        exposure=result['holdout']['temporal_exposure']
+        self.assertGreater(exposure['rows'],500)
+        self.assertEqual(exposure['rows'],40*exposure['joint_minutes'])
+        self.assertEqual(exposure['max_rows_per_minute'],40)
+        self.assertLessEqual(exposure['joint_utc_hours'],2)
+        self.assertEqual(exposure['joint_utc_days'],1)
+        self.assertIsNone(exposure['effective_sample_size'])
+        self.assertFalse(exposure['independence_assumed'])
+        blocks=result['holdout']['chronological_utc_hour_blocks']
+        self.assertEqual(sum(r['n'] for r in blocks),result['holdout']['n'])
+        self.assertEqual(sum(r['joint_minutes'] for r in blocks),exposure['joint_minutes'])
+        expected=sum(r['brier']*r['n'] for r in blocks)/exposure['rows']
+        self.assertAlmostEqual(expected,result['holdout']['brier'])
+
+    def test_hour_block_display_keeps_chronological_recent_blocks_without_tuning(self):
+        result=train(samples(800,step=3600))
+        report=result['holdout'];blocks=report['chronological_utc_hour_blocks']
+        self.assertTrue(report['hour_blocks_truncated'])
+        self.assertEqual(len(blocks),48)
+        self.assertEqual([r['utc_hour_start'] for r in blocks],sorted(r['utc_hour_start'] for r in blocks))
+        self.assertEqual(blocks[-1]['utc_hour_start'],int(report['temporal_exposure']['last_created']//3600)*3600)
+        self.assertFalse(result['eligible_for_live'] or result['trading_enabled'])
+
     def test_separable_supervised_labels_are_learned_without_live_permission(self):
         result = train(samples())
         self.assertEqual(result['state'], 'trained')

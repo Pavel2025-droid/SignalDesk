@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 from tkinter.scrolledtext import ScrolledText
 
+from . import health
 from .operations import _read,snapshot
 from .telegram_notify import data_folder
 
@@ -50,9 +51,17 @@ def describe(value):
     audit.extend(['','Разметка исходов и независимый пересчёт показываются отдельно.',
         'Исключённые записи не считаются проигрышами и не пропадают из знаменателя.'])
     task=value.get('task_registration',{})
+    execution=value.get('demo_execution',{})
     ops=['ВОССТАНОВЛЕНИЕ', 'Автозапуск: '+str(task.get('state','не настроен')),
         'Запускается после входа текущего пользователя в Windows; проверка каждые 5 минут.',
-        'После сна или потери соединения может потребоваться новая DEMO-сессия.','', 'ТРЕБУЕТ ВНИМАНИЯ']
+        'После сна или потери соединения может потребоваться новая DEMO-сессия.','',
+        'ОТДЕЛЬНЫЙ DEMO-ИСПОЛНИТЕЛЬ',
+        'Состояние: '+str(execution.get('state','не проверено')),
+        'Причина: '+str(execution.get('reason','н/д')),
+        'Запрошен запуск: '+str(execution.get('requested_enabled','н/д')),
+        'Сейчас работает и подтвердил DEMO: '+str(execution.get('active',False)),
+        'Отметка включения в файле сама по себе не подтверждает работающий процесс.',
+        'Аналитическое восстановление не продлевает срок DEMO-исполнителя.','', 'ТРЕБУЕТ ВНИМАНИЯ']
     issues=value.get('issues',[])
     ops.extend(str(item.get('service',''))+': '+str(item.get('reason','')) for item in issues if isinstance(item,dict))
     if not issues:ops.append('Свежие статусы всех компонентов; ошибок не обнаружено.')
@@ -90,7 +99,11 @@ def describe(value):
             'Возможности: '+_n(row.get('n_opportunities'))+'; прогнозы: '+_n(row.get('n_trades')),
             'EV на прогноз: '+_n(row.get('unit_ev',row.get('trade_ev',row.get('trade_unit_ev')))),
             'EV на возможность: '+_n(row.get('opportunity_unit_ev',row.get('opportunity_ev'))),''])
-    return dict(models='\n'.join(models),archive='\n'.join(audit),operations='\n'.join(ops),
+    doc=value.get('health')
+    details=health.describe(doc)
+    if doc:
+        details+=health.model_lines(doc['learning'])
+    return dict(health='\n'.join(details),models='\n'.join(models),archive='\n'.join(audit),operations='\n'.join(ops),
                 telegram='\n'.join(telegram),strategies='\n'.join(comparison))
 
 
@@ -123,7 +136,7 @@ class OperationsWindow(tk.Toplevel):
         self.table.pack(fill='x',padx=10,pady=5)
         book=ttk.Notebook(self);book.pack(fill='both',expand=True,padx=10,pady=8)
         self.panels={}
-        for key,title in (('telegram','Результаты Telegram'),('strategies','Сравнение стратегий'),
+        for key,title in (('health','Почему нет сигналов'),('telegram','Результаты Telegram'),('strategies','Сравнение стратегий'),
                           ('models','Модели и калибровка'),('archive','Качество архива'),('operations','Сбои и восстановление')):
             frame=ttk.Frame(book);book.add(frame,text=title)
             text=ScrolledText(frame,wrap='word',font=('Consolas',10));text.pack(fill='both',expand=True)

@@ -129,19 +129,29 @@ def _coverage(db, columns):
     if not {'asset', 'ts', 'kind'}.issubset(columns):
         return []
     received = 'received' if 'received' in columns else 'NULL'
-    base = '''SELECT COUNT(*),MIN(ts),MAX(ts),MIN({r}),MAX({r}),
-        COUNT(DISTINCT asset),
-        COUNT(DISTINCT CASE WHEN LOWER(SUBSTR(asset,-4))='_otc' THEN asset END),
-        COUNT(DISTINCT CASE WHEN LOWER(SUBSTR(asset,-4))!='_otc' THEN asset END)
-        FROM quotes'''.format(r=received)
-    rows = []
-    for name, where in (
+    metrics=('COUNT(*)','MIN(ts)','MAX(ts)',f'MIN({received})',f'MAX({received})',
+             'COUNT(DISTINCT asset)',
+             "COUNT(DISTINCT CASE WHEN LOWER(SUBSTR(asset,-4))='_otc' THEN asset END)",
+             "COUNT(DISTINCT CASE WHEN LOWER(SUBSTR(asset,-4))!='_otc' THEN asset END)")
+    groups=(
         ('history', "kind='history'"), ('stream', "kind='stream'"),
         ('stream_fresh', "kind='stream' AND {r}-ts BETWEEN 0 AND 10".format(r=received)),
         ('stream_late', "kind='stream' AND {r}-ts>10".format(r=received)),
         ('stream_bad_time', "kind='stream' AND ({r} IS NULL OR {r}-ts<0 OR ts IS NULL)".format(r=received)),
-    ):
-        row = db.execute(base + ' WHERE ' + where).fetchone()
+    )
+    # One pass over quotes, retaining the exact original filters, including
+    # missing timestamps. No grouping or sorting of raw quote rows on disk.
+    if sqlite3.sqlite_version_info >= (3,30,0):
+        agg=','.join(f'{metric} FILTER (WHERE {where})' for _,where in groups for metric in metrics)
+        values=db.execute('SELECT '+agg+' FROM quotes').fetchone()
+    else:
+        values=None
+    rows = []
+    for i,(name,where) in enumerate(groups):
+        if values is None:
+            row=db.execute('SELECT '+','.join(metrics)+' FROM quotes WHERE '+where).fetchone()
+        else:
+            row=values[i*len(metrics):(i+1)*len(metrics)]
         rows.append(dict(zip(('count', 'source_first', 'source_last', 'received_first',
                               'received_last', 'assets', 'otc_assets', 'regular_assets'), row), kind=name))
     return rows

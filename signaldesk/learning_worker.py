@@ -20,7 +20,7 @@ import sys
 import time
 import uuid
 
-from . import learning_data, learning_model
+from . import learning_data, learning_model, shadow_quality
 from .atomic_status import atomic_json
 from .instance import InstanceLock
 from .night_report import _atomic_write
@@ -46,17 +46,23 @@ class _Budget:
         self.started = self.clock()
         self.deadline = self.started + seconds
         self.reason = None
+        self.next_stop_poll = self.started
 
-    def cancelled(self):
+    def cancelled(self, *, force=False):
         if self.reason is None:
-            if self.stop.exists():
-                self.reason = 'LEARNING_STOP_REQUESTED'
-            elif self.clock() >= self.deadline:
+            now = self.clock()
+            if force or now >= self.next_stop_poll:
+                self.next_stop_poll = now + .05
+                if self.stop.exists():
+                    self.reason = 'LEARNING_STOP_REQUESTED'
+                    return True
+                now = self.clock()
+            if now >= self.deadline:
                 self.reason = 'LEARNING_CYCLE_BUDGET_EXCEEDED'
         return self.reason is not None
 
-    def check(self):
-        if self.cancelled():
+    def check(self, *, force=False):
+        if self.cancelled(force=force):
             raise _Cancelled(self.reason)
 
 
@@ -142,22 +148,43 @@ def _replay_later_observations(db, artifact, samples, now, check):
     threshold = model.get('config', {}).get('selection_threshold', .65)
     if not _finite(threshold) or not 0 < threshold < 1:
         raise ValueError('MODEL_THRESHOLD_INVALID')
-    rows = []
+    pending = {}
     for sample in samples:
         check()
         if sample['source_key'] != model['source_key'] or not registered < sample['created']:
             continue
         if sample['due'] + 5 > now:
             continue
-        if sample['y'] not in (0, 1) or not _finite(sample['payout']) or not 0 < sample['payout'] <= 100:
+        if (type(sample['id']) is not int or sample['id'] <= 0 or sample['id'] in pending
+                or type(sample['y']) is not int or sample['y'] not in (0, 1)
+                or not _finite(sample['payout']) or not 0 < sample['payout'] <= 100):
             raise ValueError('INVALID_VERIFIED_REPLAY_SAMPLE')
+        pending[sample['id']] = sample
+    # Look up exact keys, not a high-water mark. Late IDs and gaps in a
+    # previous window must still be scored. Stay below SQLite's variable limit.
+    ids = list(pending)
+    for offset in range(0, len(ids), 400):
+        check()
+        chunk = ids[offset:offset+400]
+        sql = ('SELECT prediction_id,created,y,payout FROM learning_shadow_replays '
+               'WHERE model_id=? AND source_key=? AND prediction_id IN ('
+               + ','.join('?' for _ in chunk) + ')')
+        for pid, formed, y, payout in db.execute(sql, (model_id, model['source_key'], *chunk)):
+            sample = pending.pop(pid)
+            if (formed, y, payout) != (sample['created'], sample['y'], sample['payout']):
+                raise ValueError('REPLAY_SAMPLE_CHANGED')
+    rows = []
+    for sample in pending.values():
+        check()
         probability = learning_model.predict(model, sample['x'])
         selected = probability >= threshold
         unit = sample['payout'] / 100 if sample['y'] else -1.0
         rows.append((model_id, sample['source_key'], sample['id'], sample['created'], probability,
                      sample['y'], sample['payout'], int(selected), unit, now))
-    with db:
-        db.executemany('INSERT OR IGNORE INTO learning_shadow_replays VALUES (?,?,?,?,?,?,?,?,?,?)', rows)
+    if rows:
+        with db:
+            db.executemany('INSERT INTO learning_shadow_replays VALUES (?,?,?,?,?,?,?,?,?,?)', rows)
+            check()
     count, wins, returns, selected, selected_wins, selected_returns = db.execute('''
         SELECT COUNT(*),COALESCE(SUM(y),0),SUM(unit_return),COALESCE(SUM(selected),0),
           COALESCE(SUM(CASE WHEN selected=1 THEN y ELSE 0 END),0),
@@ -166,12 +193,37 @@ def _replay_later_observations(db, artifact, samples, now, check):
     return dict(model_id=model_id, registered_at=registered, training_asof=trained_at,
                 prospective_not_before=registered,
                 registration_scope='conservative_not_before_barrier_not_exact_publication_timestamp',
-                n=count, wins=wins,
+                n=count, wins=wins, newly_scored=len(rows),
                 unit_ev=returns / count if count else None, selected_n=selected,
                 selected_wins=selected_wins, selected_unit_ev=selected_returns / selected if selected else None,
                 evaluation_kind='causal_replay_of_forecasts_after_model_registration_not_live_signal_delivery',
                 timely_prediction_delivery=False, eligible_for_live=False,
                 reason_codes=['PROSPECTIVE_REPLAY_IS_NOT_EXECUTION_PROOF', 'LIVE_PROMOTION_NOT_IMPLEMENTED'])
+
+
+def _paired_replay(db, reference, candidate, now, check):
+    """Compare probability errors only on the exact same later observations."""
+    first, current = reference['model'], candidate['model']
+    if first['source_key'] != current['source_key']:
+        raise ValueError('PAIR_SOURCE_MISMATCH')
+    start = max(reference['prospective_not_before'], candidate['prospective_not_before'])
+    check()
+    total, n, wins, candidate_error, reference_error = db.execute('''
+        SELECT COUNT(*), COUNT(r.prediction_id), SUM(r.y),
+               AVG(CASE WHEN r.prediction_id IS NOT NULL THEN
+                   (c.probability-c.y)*(c.probability-c.y) END),
+               AVG((r.probability-r.y)*(r.probability-r.y))
+          FROM learning_shadow_replays c
+          LEFT JOIN learning_shadow_replays r ON r.model_id=? AND r.source_key=c.source_key
+               AND r.prediction_id=c.prediction_id AND r.created=c.created AND r.y=c.y AND r.payout=c.payout
+         WHERE c.model_id=? AND c.source_key=? AND c.created>? AND c.created<=?
+        ''', (first['candidate_id'], current['candidate_id'], current['source_key'], start, now-65)).fetchone()
+    check()
+    return dict(reference_id=first['candidate_id'], candidate_id=current['candidate_id'],
+                after=start, n=n, unmatched=total-n, wins=wins or 0, losses=n-(wins or 0),
+                candidate_brier=candidate_error, reference_brier=reference_error,
+                brier_delta=candidate_error-reference_error if n else None,
+                evaluation_kind='paired_later_replay_not_live_delivery', eligible_for_live=False)
 
 
 def render_report(status):
@@ -187,16 +239,40 @@ def render_report(status):
                   'Обработано за проход: ' + str(collection.get('processed', 0)) + '.',
                   'Причины исключений: ' + json.dumps(collection.get('excluded', {}), ensure_ascii=False) + '.',
                   'Это ограниченная выборка обучения; полного аудита архива этим отчётом не производится.', '']
+        if collection.get('withheld_valid'):
+            lines += [f"Ожидают завершения группы прогнозов за один момент времени — {collection['withheld_valid']}.", '']
     if status.get('candidate_id'):
         lines += ['Текущий кандидат: `' + status['candidate_id'] + '`.',
                   'Новых подтверждённых исходов после обучения: ' + str(status.get('new_verified_since_fit', 0)) + '.',
                   'Повторное обучение: не менее 100 новых WIN/LOSS и не чаще одного раза в 15 минут.', '']
     if status.get('holdout') is not None:
+        exposure=status['holdout'].get('temporal_exposure',{})
+        if exposure:
+            lines += [f"Временной охват проверки: {exposure.get('rows')} строк, "
+                      f"{exposure.get('joint_minutes')} разных минут, {exposure.get('joint_utc_hours')} UTC-часов, "
+                      f"{exposure.get('joint_utc_days')} UTC-дней.",
+                      'Это наблюдаемые временные группы, не число независимых сделок. '
+                      'Эффективный размер выборки и доверительный интервал здесь не оценены.', '']
         lines += ['Хронологическая проверка истории (диагностика, не новый forward-эксперимент):',
                   '```json', json.dumps(status['holdout'], ensure_ascii=False, indent=2, allow_nan=False), '```', '']
+    lines += shadow_quality.lines(status.get('comparison_holdout'), '### Хронологическая проверка')
+    lines += shadow_quality.lines(status.get('comparison_later'), '### Данные после регистрации, пересчёт по известным исходам')
+    lines += shadow_quality.lines(status.get('previous_comparison'), '### Предыдущая версия перед сменой модели')
     if status.get('prospective_replay'):
         lines += ['Зафиксированная модель на более поздних наблюдениях (пересчёт после получения исхода, не доставка сигнала):',
                   '```json', json.dumps(status['prospective_replay'], ensure_ascii=False, indent=2, allow_nan=False), '```', '']
+    for field, title in (('paired_replay', 'Текущая модель'), ('outgoing_paired_replay', 'Предыдущая модель')):
+        pair = status.get(field)
+        if not pair:
+            continue
+        lines += [f"### {title} и первая модель на одинаковых прогнозах", '',
+                  f"Общих исходов — {pair['n']}. Без совпадения — {pair['unmatched']}."]
+        if pair['n']:
+            lines += [f"Ошибка Брайера у сравниваемой модели {pair['candidate_brier']:.6f}, "
+                      f"у первой {pair['reference_brier']:.6f}. Меньшая ошибка лучше."]
+        else:
+            lines += ['Общих исходов пока нет. Сравнение отложено.']
+        lines += ['Учитываются только наблюдения после регистрации обеих моделей. Допуск в торговлю выключен.', '']
     lines += ['Действующая SMA3/10, её регистрация, прежние исходы и ставки не изменяются.',
               'Выигрыши и проигрыши учитываются вместе. Неизвестные/неподтверждённые исходы не становятся метками обучения.']
     return '\n'.join(lines) + '\n'
@@ -244,23 +320,50 @@ def run_cycle(folder, *, now=None, budget_seconds=30, batch_size=128):
         if meta.get('candidate_id'):
             current = _load_artifact(state_folder, meta['candidate_id'], meta['artifact_sha256'])
             status.update(candidate_id=meta['candidate_id'], last_fit_at=meta['last_fit_at'],
-                          holdout=current.get('holdout'))
+                          successful_fits=meta.get('successful_fits', 0),
+                          comparison_holdout=current.get('comparison_holdout'),
+                          previous_comparison=meta.get('previous_comparison'), holdout=current.get('holdout'))
         _publish_status(state_folder, status)
         collection = learning_data.collect(folder / 'analysis.sqlite3', db, now,
                                           batch_size=batch_size, check=budget.check)
         status['collection'] = collection
         budget.check()
-        samples = learning_data.load_samples(db, max_samples=MAX_SAMPLES)
+        samples = learning_data.load_samples(db, max_samples=MAX_SAMPLES, before=collection.get('incomplete_created'))
         total_valid = collection['total_valid']
-        new_valid = total_valid - meta.get('last_fit_total_valid', 0)
-        if new_valid < 0:
+        complete = total_valid - collection.get('withheld_valid', 0)
+        previous_count = meta.get('last_fit_total_valid', 0)
+        if total_valid < previous_count or not 0 <= complete <= total_valid:
             raise ValueError('LEARNING_DATASET_REGRESSED')
-        status.update(training_window_samples=len(samples), new_verified_since_fit=new_valid)
+        # A previous build may already have counted a currently incomplete group.
+        new_valid = max(0, complete - previous_count)
+        status.update(training_window_samples=len(samples), complete_verified=complete, new_verified_since_fit=new_valid)
+        reference = None
+        replays = []
+        if current is not None:
+            if current['model']['source_key'] != collection['source_key']:
+                raise ValueError('LEARNING_MODEL_SOURCE_MISMATCH')
+            if (meta['reference_model_id'] == meta['candidate_id'] and
+                    meta['reference_artifact_sha256'] != meta['artifact_sha256']):
+                raise ValueError('MODEL_ARTIFACT_INTEGRITY')
+            reference = (current if meta['reference_model_id'] == meta['candidate_id']
+                         else _load_artifact(state_folder, meta['reference_model_id'], meta['reference_artifact_sha256']))
+            if reference['model']['source_key'] != collection['source_key']:
+                raise ValueError('LEARNING_REFERENCE_SOURCE_MISMATCH')
+            if isinstance(meta.get('last_paired_replay'), dict):
+                status['outgoing_paired_replay'] = meta['last_paired_replay']
+            replays.append(_replay_later_observations(db, reference, samples, now, budget.check))
+            if reference is not current:
+                # Settle the outgoing model BEFORE switching the pointer. The
+                # cohort that triggers retraining used to be lost for this model.
+                replays.append(_replay_later_observations(db, current, samples, now, budget.check))
+                status['paired_replay'] = _paired_replay(db, reference, current, now, budget.check)
+        if current is not None and 'comparison_fit' in current:
+            status['comparison_later'] = shadow_quality.replay(current, samples, now, budget.check)
         should_train = current is None or (new_valid >= RETRAIN_NEW_RESULTS and now - meta['last_fit_at'] >= RETRAIN_SECONDS)
         if should_train:
             budget.check()
-            trained = learning_model.train(samples, now, check=budget.check)
-            budget.check()
+            trained = learning_model.train(samples, now, check=budget.check, compare=True)
+            budget.check(force=True)
             if trained['state'] == 'trained':
                 model = trained['model']
                 if model.get('source_key') != collection['source_key']:
@@ -277,15 +380,32 @@ def run_cycle(folder, *, now=None, budget_seconds=30, batch_size=128):
                 if time.time() >= trained['prospective_not_before']:
                     raise ValueError('MODEL_PUBLICATION_EXCEEDED_REGISTRATION_BARRIER')
                 values = dict(candidate_id=model['candidate_id'], artifact_sha256=digest,
-                              last_fit_at=now, last_fit_total_valid=total_valid,
+                              last_fit_at=now, last_fit_total_valid=complete,
                               successful_fits=meta.get('successful_fits', 0) + 1)
                 if 'reference_model_id' not in meta:
                     values.update(reference_model_id=model['candidate_id'], reference_artifact_sha256=digest)
+                if 'paired_replay' in status:
+                    values['last_paired_replay'] = status['paired_replay']
+                if 'comparison_later' in status:
+                    values['previous_comparison'] = status['comparison_later']
+                next_replays = replays[:1] + [_replay_later_observations(db, trained, samples, now, budget.check)]
+                next_pair = _paired_replay(db, reference, trained, now, budget.check) if reference is not None else None
+                budget.check(force=True)
+                if time.time() >= trained['prospective_not_before']:
+                    raise ValueError('MODEL_PUBLICATION_EXCEEDED_REGISTRATION_BARRIER')
                 _save_meta(db, values)
                 meta.update(values)
                 current = trained
+                if 'paired_replay' in status:
+                    status['outgoing_paired_replay'] = status.pop('paired_replay')
+                replays = next_replays
+                if next_pair is not None:
+                    status['paired_replay'] = next_pair
                 status.update(state='trained', candidate_id=model['candidate_id'], last_fit_at=now,
                               new_verified_since_fit=0, holdout=trained.get('holdout'),
+                              comparison_holdout=trained.get('comparison_holdout'),
+                              previous_comparison=meta.get('previous_comparison'),
+                              comparison_later=shadow_quality.replay(trained, [], now, budget.check),
                               prospective_not_before=trained['prospective_not_before'])
                 status['reason_codes'] = trained.get('reason_codes', [])
             else:
@@ -296,10 +416,6 @@ def run_cycle(folder, *, now=None, budget_seconds=30, batch_size=128):
             status.update(state='collecting', reason_codes=['WAITING_FOR_RETRAIN_INTERVAL_OR_100_NEW_VERIFIED_RESULTS'])
         budget.check()
         if current is not None:
-            reference = _load_artifact(state_folder, meta['reference_model_id'], meta['reference_artifact_sha256'])
-            replays = [_replay_later_observations(db, reference, samples, now, budget.check)]
-            if current['model']['candidate_id'] != reference['model']['candidate_id']:
-                replays.append(_replay_later_observations(db, current, samples, now, budget.check))
             status['prospective_replay'] = replays
             status['reference_model_id'] = meta['reference_model_id']
         status['successful_fits'] = meta.get('successful_fits', 0)
@@ -320,6 +436,15 @@ def run_cycle(folder, *, now=None, budget_seconds=30, batch_size=128):
         finally:
             lock.close()
     return status
+
+
+def _next_batch(requested, last):
+    # A previous collection may have committed just before training ran out of
+    # time. Free time for that fit, without moving the cursor past a single ID.
+    if (last and last.get('state')=='unavailable'
+            and last.get('reason_codes')==['LEARNING_CYCLE_BUDGET_EXCEEDED']):
+        return min(requested,64)
+    return requested
 
 
 def main(argv=None):
@@ -347,12 +472,24 @@ def main(argv=None):
     stop = state_folder / STOP
     end = time.monotonic() + (deadline - started)
     latest = None
+    next_frames = 0.0
     try:
         while not stop.exists() and time.monotonic() < end:
-            latest = run_cycle(folder, budget_seconds=args.budget_seconds, batch_size=args.batch_size)
+            latest = run_cycle(folder, budget_seconds=args.budget_seconds,
+                               batch_size=_next_batch(args.batch_size,latest))
             if args.once:
                 return 0 if latest['state'] != 'unavailable' else 1
             pause_until = min(end, time.monotonic() + CYCLE_INTERVAL)
+            if (latest['state'] in ('trained','collecting','waiting') and time.monotonic()>=next_frames
+                    and not stop.exists() and end-time.monotonic()>7):
+                # This job has a separate budget, uses the inter-cycle pause only
+                # and must never invalidate a successfully published primary model.
+                from . import candle_learning
+                next_frames = time.monotonic() + candle_learning.INTERVAL
+                try:
+                    candle_learning.refresh(folder)
+                except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, ArithmeticError, RuntimeError):
+                    next_frames = time.monotonic() + 180
             while not stop.exists() and time.monotonic() < pause_until:
                 time.sleep(max(0.0, min(.2, pause_until - time.monotonic())))
         if latest is None:

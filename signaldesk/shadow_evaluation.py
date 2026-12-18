@@ -18,7 +18,7 @@ import re
 import sqlite3
 import time
 
-from . import learning_data, learning_model, model_validation
+from . import learning_data, learning_model, model_validation, shadow_forward, shadow_frames
 from .atomic_status import atomic_json
 from .instance import InstanceLock
 from .night_report import _atomic_write
@@ -57,18 +57,31 @@ class _Budget:
         self.deadline = self.started + seconds
         self.path = path
         self.reason = None
+        self.next_stop_poll = self.started
 
-    def cancelled(self):
-        if self.reason is None:
-            if self.path.exists():self.reason = 'SHADOW_EVALUATION_STOP_REQUESTED'
-            elif time.monotonic() >= self.deadline:self.reason = 'SHADOW_EVALUATION_BUDGET_EXCEEDED'
+    def cancelled(self, *, force=False):
+        if self.reason is not None:
+            return True
+        # The SQLite handler runs every 1000 VM instructions. Limit only the
+        # filesystem probe. The monotonic deadline is checked on every call.
+        now = time.monotonic()
+        if force or now >= self.next_stop_poll:
+            self.next_stop_poll = now + .05
+            if self.path.exists():
+                self.reason = 'SHADOW_EVALUATION_STOP_REQUESTED'
+                return True
+            now = time.monotonic()
+        if now >= self.deadline:
+            self.reason = 'SHADOW_EVALUATION_BUDGET_EXCEEDED'
         return self.reason is not None
 
     def check(self):
-        if self.cancelled():raise _Cancelled(self.reason)
+        if self.cancelled(force=True):raise _Cancelled(self.reason)
 
 
 def _schema(db):
+    shadow_forward.schema(db)
+    shadow_frames.schema(db)
     db.executescript('''
         CREATE TABLE IF NOT EXISTS evaluation_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS evaluation_records(
@@ -196,6 +209,10 @@ def _validate_receipt(row, folder, now, budget):
             or not _same(model.get('config',{}).get('selection_threshold'), p['selection_threshold'])
             or not _same(learning_model.predict(model,p['x']),p['probability'])):
         return p, 'MODEL_PROBABILITY_OR_REGISTRATION_MISMATCH'
+    if 'forward' in p:
+        expected = shadow_forward.predict(artifact,p['asset'],p['x'],p['created'])
+        if expected is None or _canonical(expected)!=_canonical(p['forward']):
+            return p,'FORWARD_PROOF_MISMATCH'
     budget.check()
     return p, None
 
@@ -272,9 +289,13 @@ def _store_result(db, source, live, receipt_id, folder, now, budget):
         outcome_json=excluded.outcome_json,evaluated_at=excluded.evaluated_at''',
         (receipt_id,row[8],row[7],created,model,asset,state,reason or 'VERIFIED_LIVE_RECEIPT',
          _canonical(outcome) if outcome else None,now))
+    shadow_frames.observe(db,source,receipt_id,p,row[8],outcome,reason,budget.check)
     if outcome is not None:
         day=int(created//86400);hour=int(created//3600)%24
         evidence=dict(receipt_sha256=row[8],committed_at=row[9],**outcome)
+        if 'forward' in p:
+            shadow_forward.store(db,receipt_id,p,outcome)
+            evidence['observations']=shadow_forward.diagnostic(p,outcome['y'])
         db.execute('INSERT OR IGNORE INTO outcomes VALUES ('+','.join('?' for _ in range(22))+')',
             (receipt_id,model,p['source_key'],p['prediction_id'],asset,created,p['due'],p['recorded_at'],
              p['payout'],p['probability'],int(p['selected']),outcome['y'],outcome['tie'],
@@ -309,13 +330,13 @@ def _summary(values):
         mean_predicted_probability=probability,account_profit=False,eligible_for_live=False)
 
 
-def _aggregate(db,where,args):
-    return _summary(db.execute('SELECT '+_SUMS+' FROM outcomes WHERE '+where,args).fetchone())
+def _aggregate(db,where,args,table,sums):
+    return _summary(db.execute('SELECT '+sums+' FROM '+table+' WHERE '+where,args).fetchone())
 
 
-def _calibration(db,where,args):
+def _calibration(db,where,args,table):
     rows=db.execute('''SELECT MIN(9,CAST(probability*10 AS INTEGER)),COUNT(*),AVG(probability),AVG(y),
-        AVG((probability-y)*(probability-y)),SUM(y) FROM outcomes WHERE y IS NOT NULL AND '''+where+
+        AVG((probability-y)*(probability-y)),SUM(y) FROM '''+table+''' WHERE y IS NOT NULL AND '''+where+
         ' GROUP BY 1 ORDER BY 1',args).fetchall()
     n=sum(r[1] for r in rows)
     result=[]
@@ -330,13 +351,35 @@ def _calibration(db,where,args):
         scope='diagnostic_only_no_fitting;ties_excluded;intervals_not_cluster_adjusted')
 
 
-def build_metrics(db,now,check=lambda:None):
+def build_metrics(db,now,check=lambda:None,*,compact=False):
     """Complete SQL totals; bounded displays explicitly identify omitted groups."""
     if not _number(now) or now<=0:raise ValueError('Positive finite metrics time required')
     def log_loss(probability,y):
         p=max(1e-12,min(1-1e-12,probability))
         return -y*math.log(p)-(1-y)*math.log(1-p)
     db.create_function('shadow_log_loss',2,log_loss,deterministic=True)
+    if not compact:
+        return _totals(db,now,check,'main.outcomes',_SUMS)
+    # Private projection for this cycle only. Read the bulky records once, leave
+    # their JSON proofs in the journal and compute the logarithm once per row.
+    # No persistent index, cache or truncated sample. The existing progress
+    # handler guards the projection, index creation and every aggregation.
+    check()
+    db.execute("""CREATE TEMP TABLE sd_week AS
+        SELECT receipt_id,model_id,asset,created,payout,probability,selected,
+               y,tie,sma_return,prior_return,random_return,prior_trades,
+               otc,regime,utc_hour,utc_day,
+               CASE WHEN y IS NOT NULL THEN shadow_log_loss(probability,y) END AS loss
+          FROM main.outcomes WHERE created>=? AND created<=?""",(now-604800,now))
+    try:
+        db.execute('CREATE INDEX temp.sd_week_by_model ON sd_week(model_id,created)')
+        db.execute('CREATE INDEX temp.sd_week_by_time ON sd_week(created)')
+        return _totals(db,now,check,'temp.sd_week',_SUMS.replace('shadow_log_loss(probability,y)','loss'))
+    finally:
+        db.execute('DROP TABLE temp.sd_week')
+
+
+def _totals(db,now,check,table,sums):
     result=dict(version=VERSION,as_of=now,account_profit=False,eligible_for_live=False,
         comparison_scope='same_captured_SMA_formation_opportunities_not_random_entry_times',
         source_scope='sealed_local_before_outcome_receipts_only',costs='recorded_payout;additional_fees_unknown',
@@ -344,23 +387,25 @@ def build_metrics(db,now,check=lambda:None):
         windows={},models=[],strata={},groups_display_cap=MAX_GROUPS,model_display_cap=MAX_MODELS,
         strata_are_descriptive_not_model_selection=True,independence_claim=False)
     coverage=dict(db.execute('SELECT status,COUNT(*) FROM evaluation_records GROUP BY status').fetchall())
-    reasons=dict(db.execute("SELECT reason,COUNT(*) FROM evaluation_records WHERE status!='RESOLVED' GROUP BY reason").fetchall())
+    reasons=dict(db.execute("SELECT reason,COUNT(*) FROM evaluation_records WHERE status<'RESOLVED' OR status>'RESOLVED' GROUP BY reason").fetchall())
     result['coverage']=dict(total=sum(coverage.values()),scope='all_copied_receipts',status_counts=coverage,reasons=reasons,
                             resolved_fraction=coverage.get('RESOLVED',0)/sum(coverage.values()) if coverage else None)
     for name,seconds in WINDOWS:
         check();where='created>=? AND created<=?';args=(now-seconds,now)
-        result['windows'][name]=dict(_aggregate(db,where,args),calibration=_calibration(db,where,args))
+        result['windows'][name]=dict(_aggregate(db,where,args,table,sums),calibration=_calibration(db,where,args,table))
     since=now-604800
-    model_count=db.execute('SELECT COUNT(DISTINCT model_id) FROM outcomes WHERE created>=? AND created<=?',(since,now)).fetchone()[0]
-    models=db.execute('SELECT model_id,MAX(created) FROM outcomes WHERE created>=? AND created<=? '
+    model_count=db.execute('SELECT COUNT(DISTINCT model_id) FROM '+table+' WHERE created>=? AND created<=?',(since,now)).fetchone()[0]
+    # Pick a representative receipt inside the same window, during the
+    # existing group scan. Never rescan the whole payload log per model.
+    models=db.execute('SELECT model_id,MAX(created),MIN(receipt_id) FROM '+table+' WHERE created>=? AND created<=? '
                       'GROUP BY model_id ORDER BY MAX(created) DESC,model_id LIMIT ?',
                       (since,now,MAX_MODELS)).fetchall()
-    for model,last in models:
+    for model,last,receipt_id in models:
         check();where='created>=? AND created<=? AND model_id=?';args=(since,now,model)
         days=db.execute('SELECT utc_day,COUNT(*),AVG(sma_return),SUM(selected),'
-            'AVG(CASE WHEN selected=1 THEN sma_return END) FROM outcomes WHERE '+where+' GROUP BY utc_day ORDER BY utc_day',args).fetchall()
+            'AVG(CASE WHEN selected=1 THEN sma_return END) FROM '+table+' WHERE '+where+' GROUP BY utc_day ORDER BY utc_day',args).fetchall()
         payload_row=db.execute('SELECT receipt_id,receipt_hash,payload_json FROM evaluation_records '
-            "WHERE model_id=? AND status='RESOLVED' ORDER BY receipt_id LIMIT 1",(model,)).fetchone()
+            "WHERE receipt_id=? AND model_id=? AND status='RESOLVED'",(receipt_id,model)).fetchone()
         provenance={}
         if payload_row:
             payload=json.loads(payload_row[2])
@@ -368,16 +413,16 @@ def build_metrics(db,now,check=lambda:None):
                 model_hash=payload.get('model_hash'),artifact_sha256=payload.get('artifact_sha256'),
                 source_key=payload.get('source_key'),runtime_run_id=payload.get('runtime_run_id'),
                 scope='one_receipt_example;all_receipts_preserved_in_evaluation_database')
-        result['models'].append(dict(model_id=model,last_created=last,summary=_aggregate(db,where,args),provenance=provenance,
-            calibration=_calibration(db,where,args),utc_day_blocks=[dict(utc_day=d,n=n,sma_unit_ev=e,
+        result['models'].append(dict(model_id=model,last_created=last,summary=_aggregate(db,where,args,table,sums),provenance=provenance,
+            calibration=_calibration(db,where,args,table),utc_day_blocks=[dict(utc_day=d,n=n,sma_unit_ev=e,
                 selected_n=s,selected_unit_ev=se) for d,n,e,s,se in days],
             confidence_interval=None,confidence_scope='insufficient_independent_block_protocol_for_profitability_claim'))
     result.update(total_models_7d=model_count,models_displayed=len(models),models_truncated=model_count>len(models))
     # The display order depends on support, never on a profitable result.
     for column in ('otc','asset','payout','utc_hour','regime'):
         check()
-        count=db.execute('SELECT COUNT(DISTINCT '+column+') FROM outcomes WHERE created>=? AND created<=?',(since,now)).fetchone()[0]
-        rows=db.execute('SELECT '+column+','+_SUMS+' FROM outcomes WHERE created>=? AND created<=? '
+        count=db.execute('SELECT COUNT(DISTINCT '+column+') FROM '+table+' WHERE created>=? AND created<=?',(since,now)).fetchone()[0]
+        rows=db.execute('SELECT '+column+',' +sums+' FROM '+table+' WHERE created>=? AND created<=? '
                         'GROUP BY '+column+' ORDER BY COUNT(*) DESC,'+column+' LIMIT ?',
                         (since,now,MAX_GROUPS)).fetchall()
         result['strata'][column]=dict(groups_total=count,groups_displayed=len(rows),truncated=count>len(rows),
@@ -408,7 +453,27 @@ def render_report(status,metrics):
              'Калибровка, временные окна, разрезы и ограничения отображения сохранены в metrics.json.',
              'Версии моделей показаны по свежести, разрезы — по размеру выборки. Лучшие группы автоматически не выбираются.',
              'Интервалы калибровочных корзин описательные; прибыльность и допуск новой модели ими не устанавливаются.']
+    lines.extend(shadow_frames.lines(metrics.get('candles')))
+    lines.extend(shadow_forward.lines(metrics.get('forward')))
     return '\n'.join(lines)+'\n'
+
+
+def _configure_metrics_cache(db):
+    # This worker closes its connection every cycle. Let the narrow projection
+    # use a bounded page cache before spilling to disk. Leave main untouched.
+    db.execute('PRAGMA temp.cache_size=-24576')
+
+
+def _metrics_indexes(db, check):
+    # This database is the evaluator's own state, never the quote source.
+    # Avoid rereading large receipt payload pages just to count reject reasons.
+    # The worker's SQL deadline also bounds initial index construction. A
+    # cancelled build is atomic and retried on a later cycle, not published as
+    # partial coverage. Keep it outside _schema's unguarded bootstrap work.
+    check()
+    db.execute('CREATE INDEX IF NOT EXISTS evaluation_reason_counts '
+               'ON evaluation_records(status,reason)')
+    check()
 
 
 def run_cycle(folder,*,now=None,batch_size=256,budget_seconds=15):
@@ -423,6 +488,7 @@ def run_cycle(folder,*,now=None,batch_size=256,budget_seconds=15):
     lock=InstanceLock(state/'evaluation.cycle.lock')
     if not lock.acquire():return dict(status,state='busy',reason='EVALUATION_CYCLE_ALREADY_RUNNING')
     budget=_Budget(state/STOP,budget_seconds);db=source=live=None
+    phase='open'
     try:
         budget.check()
         if not (folder/'analysis.sqlite3').is_file() or not (state/'live.sqlite3').is_file():
@@ -441,10 +507,12 @@ def run_cycle(folder,*,now=None,batch_size=256,budget_seconds=15):
             if anchor is None or anchor[0]!=meta.get('anchor'):raise ValueError('EVALUATION_RECEIPT_ANCHOR_CHANGED')
         ids=[r[0] for r in db.execute("SELECT receipt_id FROM evaluation_records WHERE status='PENDING' ORDER BY receipt_id LIMIT ?",(batch_size,))]
         new=[r[0] for r in live.execute('SELECT id FROM receipts WHERE id>? ORDER BY id LIMIT ?',(cursor,batch_size))]
+        phase='receipts'
         states=Counter()
         with db:
             for receipt_id in ids+new:
                 states[_store_result(db,source,live,receipt_id,folder,now,budget)]+=1
+            shadow_frames.settle(db,source,now,budget.check,batch_size*2)
             if new:
                 cursor=new[-1]
                 anchor=live.execute('SELECT receipt_sha256 FROM receipts WHERE id=?',(cursor,)).fetchone()[0]
@@ -453,13 +521,24 @@ def run_cycle(folder,*,now=None,batch_size=256,budget_seconds=15):
             db.executemany('INSERT OR REPLACE INTO evaluation_meta VALUES (?,?)',
                 [('identity',fingerprint),('cursor',str(cursor)),('anchor',anchor),('version',VERSION)])
         budget.check()
-        metrics=build_metrics(db,now,budget.check)
+        # Release read snapshots before computing the local summaries. Large
+        # reports must not keep the collector's WAL pinned unnecessarily.
         source_total=live.execute('SELECT COUNT(*) FROM receipts').fetchone()[0]
+        source.close();source=None
+        live.close();live=None
+        phase='metrics'
+        status['before_metrics_seconds']=round(time.monotonic()-budget.started,3)
+        _metrics_indexes(db,budget.check)
+        _configure_metrics_cache(db)
+        metrics=build_metrics(db,now,budget.check,compact=True)
+        metrics['forward']=shadow_forward.summary(db,now)
+        metrics['candles']=shadow_frames.summary(db,now)
+        status.update(forward=metrics['forward'],candles=metrics['candles'],
+                      comparison_source=hashlib.sha256(str((folder/'analysis.sqlite3').resolve()).encode()).hexdigest())
+        phase='publish'
         metrics['coverage'].update(source_receipts_total=source_total,
             not_yet_scanned=max(0,source_total-metrics['coverage']['total']),
             source_resolved_fraction=metrics['coverage']['status_counts'].get('RESOLVED',0)/source_total if source_total else None)
-        source.close();source=None
-        live.close();live=None
         status.update(state='ready',processed=len(ids)+len(new),cycle_states=dict(states),cursor_id=cursor,
                       coverage=metrics['coverage'],models_7d=metrics['total_models_7d'])
         # Publish only a complete bounded metrics pass. A timeout preserves the
@@ -470,6 +549,7 @@ def run_cycle(folder,*,now=None,batch_size=256,budget_seconds=15):
         if db is not None:
             db.set_progress_handler(None,0);db.rollback()
         status.update(state='stopped' if budget.reason=='SHADOW_EVALUATION_STOP_REQUESTED' else 'unavailable',
+                      interrupted_phase=phase,
                       reason=budget.reason or 'SHADOW_EVALUATION_UNAVAILABLE',error_type=type(error).__name__)
     finally:
         for connection in (db,source,live):

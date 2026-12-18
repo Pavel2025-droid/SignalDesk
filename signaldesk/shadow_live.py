@@ -19,13 +19,12 @@ import sqlite3
 import threading
 import time
 
-from . import learning_data, learning_model, model_validation
+from . import learning_data, learning_model, model_validation, shadow_forward, shadow_frames
 from .atomic_status import atomic_json
 from .learning_worker import _load_artifact
 
 VERSION = 'live_shadow_receipt_v1'
 POLICY_MIN_PAYOUT = 92.0
-MAX_QUOTES = 20000
 MAX_FORECASTS = 256
 ASYNC_CAPTURE_SECONDS = 1.5
 MAX_CAPTURE_SECONDS = 2.0
@@ -110,22 +109,30 @@ def _artifact(folder, key, identity, clock):
 
 def _formation(db, forecast, check):
     created=forecast['created'];boundary=int(created//60)*60
-    rows=db.execute('SELECT ts,price,received FROM quotes WHERE asset=? AND kind=\'stream\' '
-        'AND ts>=? AND ts<? ORDER BY ts LIMIT ?',
-        (forecast['asset'],boundary-600,boundary,MAX_QUOTES+1)).fetchall()
-    check()
-    if len(rows)>MAX_QUOTES:raise _Skip('FEATURE_QUOTE_WINDOW_LIMIT')
-    minutes={}
-    for ts,price,received in rows:
-        if (all(_number(v) for v in (ts,price,received)) and price>0
-                and ts<=received<=created and received-ts<=5):
-            minutes.setdefault(int(ts//60)*60,[]).append((ts,price,received))
+    # Features use only the first/last admissible tick of each closed minute.
+    # Seek those edges using (asset,ts), rather than fetching every intervening
+    # row from the large, time-interleaved quote table. Each seek remains under
+    # the connection's SQL progress deadline, including an all-invalid minute.
+    # The predicates match the former finite-number/causal Python filter; do
+    # not let malformed, historical or late ticks conceal a valid edge.
+    edge_sql='''SELECT ts,price,received FROM quotes WHERE asset=? AND ts>=? AND ts<?
+        AND kind='stream' AND typeof(ts) IN ('integer','real')
+        AND typeof(price) IN ('integer','real') AND price>0 AND price<1e999
+        AND typeof(received) IN ('integer','real')
+        AND ts<=received AND received<=? AND received-ts<=5 ORDER BY ts '''
     bars=[]
     for i in range(1,11):
-        start=boundary-i*60;quotes=minutes.get(start,[])
-        if len(quotes)<2 or quotes[0][0]>start+10 or quotes[-1][0]<start+50:
+        check()
+        start=boundary-i*60
+        args=(forecast['asset'],start,start+60,created)
+        first=db.execute(edge_sql+'ASC LIMIT 1',args).fetchone()
+        if first is None or first[0]>start+10:
             raise _Skip('INCOMPLETE_CAUSAL_STREAM_HISTORY')
-        bars.append((start,quotes))
+        last=db.execute(edge_sql+'DESC LIMIT 1',args).fetchone()
+        check()
+        if last is None or last[0]<start+50:
+            raise _Skip('INCOMPLETE_CAUSAL_STREAM_HISTORY')
+        bars.append((start,(first,last)))
     closes=[quotes[-1][1] for _,quotes in bars]
     short=math.fsum(closes[:3])/3;long=math.fsum(closes)/10
     expected='call' if short>long else 'put'
@@ -144,7 +151,7 @@ def _formation(db, forecast, check):
                entry_received=entry[2])
     prior=bars[0][1]
     previous='call' if prior[-1][1]>prior[0][1] else 'put' if prior[-1][1]<prior[0][1] else None
-    return x,proof,previous,max(q[2] for _,qs in bars for q in qs)
+    return x,proof,previous,max(q[2] for _,qs in bars for q in qs),[(qs[0],qs[-1]) for _,qs in bars]
 
 
 def _payload(db,folder,forecast,key,identity,artifact,artifact_sha,wall,check):
@@ -166,17 +173,19 @@ def _payload(db,folder,forecast,key,identity,artifact,artifact_sha,wall,check):
             created,due,forecast['entry_ts'],forecast['entry'],forecast['direction']):
         raise _Skip('SOURCE_FORECAST_MISMATCH')
     if row[8]!='PENDING':raise _Skip('SOURCE_ALREADY_HAS_OUTCOME')
-    x,proof,previous,max_received=_formation(db,forecast,check)
+    x,proof,previous,max_received,edges=_formation(db,forecast,check)
     payout,reason=learning_data._payout(db,forecast['asset'],created)
     if reason:raise _Skip(reason)
     probability=learning_model.predict(model,x)
+    forward=shadow_forward.predict(artifact,forecast['asset'],x,created)
+    candles=shadow_frames.capture(db,forecast['asset'],created,check,recent=edges)
     check()
     observed=wall()
     if not created<=observed<=created+5 or observed>=due:raise _Skip('LATE_OR_FUTURE_CAPTURE')
     random_direction='call' if int(digest([key,forecast['asset'],created,forecast['id'],'sha256_direction_v1'])[-2:],16)%2 else 'put'
     feature_names=list(learning_model.FEATURE_NAMES)
     threshold=model['config']['selection_threshold']
-    return dict(schema_version=1,capture_version=VERSION,source_key=key,source_path=str(folder/'analysis.sqlite3'),
+    payload=dict(schema_version=1,capture_version=VERSION,source_key=key,source_path=str(folder/'analysis.sqlite3'),
         source_identity=json.loads(identity),prediction_id=forecast['id'],asset=forecast['asset'],
         base_model=model_validation.MODEL,base_model_version=model_validation.MODEL_VERSION,runtime_run_id=row[9],
         created=created,due=due,entry_ts=forecast['entry_ts'],entry=forecast['entry'],entry_received=proof['entry_received'],
@@ -191,6 +200,11 @@ def _payload(db,folder,forecast,key,identity,artifact,artifact_sha,wall,check):
         feature_sha256=digest(dict(x=x,feature_names=feature_names,features_proof=proof)),
         regime='TREND' if x[4]>=.6 else 'RANGE' if x[4]<=.3 else 'MIXED',
         otc=forecast['asset'].lower().endswith('_otc'),recorded_at=observed)
+    if candles:
+        payload['candles']=candles
+    if forward is not None:
+        payload['forward']=forward
+    return payload
 
 
 def capture_batch(source_db,folder,forecasts,now,*,budget_seconds=.2,wall_clock=None,monotonic=None):

@@ -88,18 +88,21 @@ class LiveStore:
     def assets(self):
         return [LIVE_PREFIX + asset for asset, count in sorted(self._counts.items()) if count > 0]
 
-    def chart(self, asset, minutes=45):
+    def chart(self, asset, minutes=45, *, interval=60):
+        # Keep the historical "minutes" argument as the number of visible bins.
+        if type(interval) is not int or interval not in (60, 120, 300):
+            raise ValueError('Supported chart intervals are 60, 120 and 300 seconds')
         native = asset.removeprefix(LIVE_PREFIX)
         last = self.db.execute('SELECT MAX(ts) FROM live_quotes WHERE asset=? AND source=?',
                                (native, SOURCE)).fetchone()[0]
         if last is None:
             return [], None
-        start = int(last // 60) * 60 - (minutes - 1) * 60
+        start = int(last // interval) * interval - (minutes - 1) * interval
         rows = self.db.execute('SELECT ts,price FROM live_quotes WHERE asset=? AND source=? AND ts>=? ORDER BY ts',
                                (native, SOURCE, start)).fetchall()
         candles = []
         for ts, price in rows:
-            bucket = int(ts // 60) * 60
+            bucket = int(ts // interval) * interval
             if not candles or candles[-1].ts != bucket:
                 candles.append(Candle(bucket, price, price, price, price, 1))
             else:

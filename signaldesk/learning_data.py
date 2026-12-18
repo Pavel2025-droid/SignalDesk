@@ -221,6 +221,11 @@ def collect(source_path,state_db,now,*,batch_size=128,bootstrap_rows=20000,check
         else:
             bootstrap=cursor=max(0,maximum-bootstrap_rows)
             anchor=None;total=valid=rejected=0
+        # IDs from one predict() transaction share a formation timestamp.
+        # A bounded cold start can bisect that set. Never train on its tail.
+        prior=source.execute('SELECT created FROM predictions WHERE id<=? '
+                             'ORDER BY id DESC LIMIT 1',(bootstrap,)).fetchone() if bootstrap else None
+        partial_start=mv.number(prior[0]) if prior else None
         rows=source.execute('SELECT '+','.join(PREDICTION_COLUMNS)+' FROM predictions WHERE id>? '
                              'ORDER BY id LIMIT ?',(cursor,batch_size)).fetchall()
         accepted=[];exclusions=[];pending=None
@@ -232,6 +237,7 @@ def collect(source_path,state_db,now,*,batch_size=128,bootstrap_rows=20000,check
                 reason='MODEL_OR_VERSION_UNREGISTERED'
             elif created is None or due is None:reason='INVALID_NUMERIC'
             elif created<protocol['validation_start']:reason='PRE_REGISTRATION'
+            elif created==partial_start:reason='PARTIAL_BOOTSTRAP_GROUP'
             elif abs(due-created-60)>1e-6 or created<0:reason='INVALID_HORIZON'
             elif created>now+5:reason='CREATION_IN_FUTURE'
             elif due+5>now or (item['status']=='PENDING' and now<due+PENDING_GRACE_SECONDS):
@@ -244,6 +250,15 @@ def collect(source_path,state_db,now,*,batch_size=128,bootstrap_rows=20000,check
             if reason:exclusions.append((key,item['id'],reason,_raw_hash(row),now))
             cursor=item['id'];anchor=_anchor(row)
         check()
+        # Read both sides from the same source snapshot, including after a
+        # restart or when a pending outcome prevented the cursor from moving.
+        incomplete=None
+        if bootstrap<cursor<maximum:
+            left=source.execute('SELECT created FROM predictions WHERE id=?',(cursor,)).fetchone()
+            right=source.execute('SELECT created FROM predictions WHERE id>? ORDER BY id LIMIT 1',
+                                 (cursor,)).fetchone()
+            if left and right and left[0]==right[0]:
+                incomplete=mv.number(left[0])
         counts=Counter(r[2] for r in exclusions)
         processed=len(accepted)+len(exclusions)
         with state_db:
@@ -258,7 +273,11 @@ def collect(source_path,state_db,now,*,batch_size=128,bootstrap_rows=20000,check
             state_db.execute('UPDATE learning_sources SET cursor_id=?,anchor_hash=?,total_processed=?,total_valid=?,'
                 'total_excluded=?,last_asof=? WHERE source_key=?',
                 (cursor,anchor,total+processed,valid+len(accepted),rejected+len(exclusions),now,key))
+            withheld=0 if incomplete is None else state_db.execute(
+                'SELECT COUNT(*) FROM learning_examples WHERE created>=?',(incomplete,)).fetchone()[0]
+            check()
         return dict(state='waiting' if not processed else 'ready',source_key=key,data_version=DATA_VERSION,
+                    incomplete_created=incomplete,withheld_valid=withheld,
                     processed=processed,accepted=len(accepted),excluded=dict(counts),pending_id=pending,
                     cursor_id=cursor,bootstrap_start_id=bootstrap,bootstrap_rows=bootstrap_rows,
                     full_archive_audit=False,total_processed=total+processed,total_valid=valid+len(accepted),
@@ -273,12 +292,16 @@ def collect(source_path,state_db,now,*,batch_size=128,bootstrap_rows=20000,check
     finally:source.close()
 
 
-def load_samples(db,max_samples=10000):
+def load_samples(db,max_samples=10000,*,before=None):
     """Return recent complete joint-time groups, never a partial oldest group."""
     if type(max_samples) is not int or not 1<=max_samples<=10000:
         raise ValueError('max_samples must be 1..10000')
+    if before is not None and mv.number(before) is None:
+        raise ValueError('Finite formation boundary required')
+    where,args=(' WHERE created<?',(before,)) if before is not None else ('',())
     rows=db.execute('SELECT source_key,prediction_id,asset,created,due,x_json,y,payout,proof_sha256 '
-        'FROM learning_examples ORDER BY created DESC,prediction_id DESC LIMIT ?',(max_samples+1,)).fetchall()
+        'FROM learning_examples'+where+' ORDER BY created DESC,prediction_id DESC LIMIT ?',
+        (*args,max_samples+1)).fetchall()
     sentinel=rows[max_samples] if len(rows)>max_samples else None
     rows=rows[:max_samples]
     if sentinel is not None and rows and sentinel[3]==rows[-1][3]:

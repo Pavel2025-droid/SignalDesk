@@ -77,6 +77,18 @@ class LearningWorkerTests(unittest.TestCase):
         self.assertIn('Хронологическая проверка истории', (self.folder / 'learning/report.md').read_text(encoding='utf-8'))
         self.assertEqual(self.read_meta()['candidate_id'], status['candidate_id'])
 
+    def test_paired_model_comparison_survives_retraining(self):
+        first=self.run_rows()
+        self.assertEqual(first['comparison_later']['n'],0)
+        after=first['prospective_not_before']
+        new=examples(120,start=after+1,first_id=9000)
+        second=self.run_rows(rows=self.rows+new,now=new[-1]['due']+10)
+        self.assertEqual(second['state'],'trained')
+        self.assertEqual(second['previous_comparison']['n'],120)
+        self.assertEqual(second['previous_comparison']['candidate_id'],first['candidate_id'])
+        self.assertEqual(second['comparison_later']['n'],0)
+        self.assertEqual(self.read_meta()['previous_comparison'],second['previous_comparison'])
+
     def test_insufficient_data_waits_without_a_fake_model(self):
         status = self.run_rows(examples(100))
         self.assertEqual(status['state'], 'waiting')
@@ -209,6 +221,86 @@ class LearningWorkerTests(unittest.TestCase):
             repeated = worker._replay_later_observations(db, artifact, later, later[-1]['due'] + 20, lambda: None)
             self.assertEqual(repeated['n'], 2)
 
+    def test_repeated_replay_reuses_completed_ids_and_checks_for_gaps(self):
+        status = self.run_rows()
+        artifact = json.loads(self.artifact_path(status).read_text(encoding='utf-8'))
+        later = examples(4, start=self.now+120, first_id=900)
+        now = later[-1]['due']+10
+        with closing(sqlite3.connect(':memory:')) as db:
+            worker._ensure_worker_schema(db)
+            worker._replay_later_observations(db, artifact, later[::2], now, lambda: None)
+            with patch.object(learning_model, 'predict', wraps=learning_model.predict) as predict:
+                result = worker._replay_later_observations(db, artifact, later, now, lambda: None)
+                self.assertEqual(predict.call_count, 2)
+                self.assertEqual((result['n'], result['wins'],result['newly_scored']), (4,2,2))
+                repeated = worker._replay_later_observations(db, artifact, later, now, lambda: None)
+                self.assertEqual(repeated['newly_scored'], 0)
+                self.assertEqual(predict.call_count, 2)
+            altered = [dict(later[0], y=1)]
+            with self.assertRaisesRegex(ValueError,'REPLAY_SAMPLE_CHANGED'):
+                worker._replay_later_observations(db, artifact, altered, now, lambda: None)
+
+    def test_pairing_uses_same_registered_outcomes_and_closes_outgoing_model(self):
+        first = self.run_rows()
+        added = examples(100, start=self.now+120, first_id=601)
+        now = added[-1]['due']+100
+        second = self.run_rows(self.rows+added, now=now)
+        self.assertNotEqual(first['candidate_id'],second['candidate_id'])
+        self.assertEqual(second['paired_replay']['n'],0)
+        self.assertIsNone(second['paired_replay']['brier_delta'])
+        more = examples(100,start=now+120,first_id=701)
+        interim = self.run_rows(self.rows+added+more[:4], now=more[3]['due']+10)
+        pair = interim['paired_replay']
+        self.assertEqual(pair['n'],4)
+        self.assertEqual(pair['wins'],2)
+        self.assertAlmostEqual(pair['brier_delta'],pair['candidate_brier']-pair['reference_brier'])
+        self.assertFalse(pair['eligible_for_live'])
+        last = self.run_rows(self.rows+added+more,now=more[-1]['due']+100)
+        self.assertNotEqual(last['candidate_id'],second['candidate_id'])
+        self.assertEqual(last['outgoing_paired_replay']['n'],100)
+        self.assertEqual(last['outgoing_paired_replay']['candidate_id'],second['candidate_id'])
+        again = self.run_rows(self.rows+added+more,now=more[-1]['due']+160)
+        self.assertEqual(again['outgoing_paired_replay'], last['outgoing_paired_replay'])
+        with closing(sqlite3.connect(self.folder/'learning/learning.sqlite3')) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM learning_shadow_replays WHERE model_id=?',
+                                        (second['candidate_id'],)).fetchone()[0],100)
+
+    def test_paired_metric_does_not_count_different_outcomes_or_missing_matches(self):
+        def artifact(name, barrier):
+            return dict(model=dict(source_key='source',candidate_id=name),prospective_not_before=barrier)
+        with closing(sqlite3.connect(':memory:')) as db:
+            worker._ensure_worker_schema(db)
+            for name,p in [('ref',.6), ('new',.8)]:
+                for pid in range(1,7):
+                    if name=='ref' and pid==4:
+                        continue
+                    # 1 is on the barrier, 3 disagrees, 4 has no counterpart,
+                    # 5 has a different payout, 6 is not yet mature.
+                    y = int(not (pid==3 and name=='ref'))
+                    payout = 80 if pid==5 and name=='new' else 92
+                    db.execute('INSERT INTO learning_shadow_replays VALUES (?,?,?,?,?,?,?,?,?,?)',
+                               (name,'source',pid,100+pid,p,y,payout,0,0,175))
+            result = worker._paired_replay(db,artifact('ref',90),artifact('new',101),170,lambda:None)
+            self.assertEqual((result['n'], result['unmatched']), (1,3))
+            self.assertAlmostEqual(result['brier_delta'], -.12)
+            self.assertFalse(result['eligible_for_live'])
+
+    def test_replay_does_not_skip_reference_artifact_integrity(self):
+        self.run_rows()
+        with closing(sqlite3.connect(self.folder/'learning/learning.sqlite3')) as db:
+            worker._save_meta(db, {'reference_artifact_sha256':'0'*64})
+        self.assertEqual(self.run_rows(now=self.now+100)['state'],'unavailable')
+
+    def test_fit_waits_for_complete_batch_timestamp(self):
+        rows = examples(500)
+        batch = dict(collection(rows),incomplete_created=rows[-1]['created'],withheld_valid=1)
+        with patch.object(learning_data,'collect',return_value=batch), \
+             patch.object(learning_data,'load_samples',return_value=rows[:-1]) as load:
+            status = worker.run_cycle(self.folder,now=self.now)
+        self.assertEqual(load.call_args.kwargs['before'],rows[-1]['created'])
+        self.assertEqual(status['new_verified_since_fit'],499)
+        self.assertEqual(status['state'],'waiting')
+
     def test_training_asof_is_not_a_prospective_publication_time(self):
         status = self.run_rows()
         artifact = json.loads(self.artifact_path(status).read_text(encoding='utf-8'))
@@ -272,6 +364,16 @@ class LearningWorkerTests(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
                 worker.main(['--folder', str(self.folder), *values])
             self.assertEqual(raised.exception.code, 2)
+
+
+class TrainingBudgetTests(unittest.TestCase):
+    def test_only_one_batch_shrinks_after_timeout(self):
+        failed={'state':'unavailable','reason_codes':['LEARNING_CYCLE_BUDGET_EXCEEDED']}
+        self.assertEqual(worker._next_batch(512,failed),64)
+        self.assertEqual(worker._next_batch(12,failed),12)
+        for last in (None,{'state':'trained'}, {'state':'collecting'},
+                     {'state':'unavailable','reason_codes':['LEARNING_SOURCE_OR_ARTIFACT_UNAVAILABLE']}):
+            self.assertEqual(worker._next_batch(512,last),512)
 
 
 if __name__ == '__main__':

@@ -9,7 +9,10 @@ import math
 from pathlib import Path
 import time
 
+from . import health
+from .execution_status import snapshot as execution_snapshot
 from .atomic_status import atomic_json
+from .signal_receipts import source_key
 from .instance import InstanceLock
 from .telegram_notify import data_folder
 
@@ -70,12 +73,35 @@ def snapshot(folder,root=None,now=None):
                 and type(model.get('selected_unit_ev')) in (int,float) and model['selected_unit_ev']<0):
             issues.append(dict(code='SHADOW_NEGATIVE_RESULT',service='learning',
                 reason='NEGATIVE_POST_REGISTRATION_REPLAY_NOT_DELIVERED',model_id=str(model.get('model_id',''))[:128]))
-    return dict(at_utc=datetime.fromtimestamp(now,timezone.utc).isoformat(),state='attention' if issues else 'ok',
+    execution=execution_snapshot(root,now)
+    if execution['requested_enabled'] and not execution['active']:
+        issues.append(dict(code='DEMO_EXECUTION_NOT_ACTIVE',service='demo_execution',reason=execution['reason']))
+    result=dict(at_utc=datetime.fromtimestamp(now,timezone.utc).isoformat(),state='attention' if issues else 'ok',
         mode='ANALYSIS_ONLY',trading_enabled=False,services=services,issues=issues,
+        demo_execution=execution,
         supervisor=supervisor,evaluation=_read(folder/'shadow/metrics.json'),
         telegram_evaluation=_read(folder/'telegram_analytics/metrics.json'),
         strategy_comparison=_read(folder/'strategy_lab/metrics.json'),
         startup=_read(root/'startup_status.json'),task_registration=_read(root/'startup_task.json'))
+    result['health']=health.build(result,_read(root/'telegram/selection_status.json'),
+                                  source_key(folder/'analysis.sqlite3'),now)
+    return result
+
+
+def _publish_health(root,folder,doc):
+    """Only the currently selected analysis may update the shared panel."""
+    root=Path(root).resolve()
+    active=_read(root/'active_analysis_session.json')
+    chosen=active.get('folder')
+    if not isinstance(chosen,str) or not chosen or active.get('trading_enabled') is not False:
+        return False
+    directory=root/'status'
+    if (folder.resolve()!=Path(chosen).resolve() or not folder.resolve().is_relative_to(root/'analysis')
+            or directory.resolve()!=directory or (directory/'health.json').is_symlink()):
+        return False
+    directory.mkdir(exist_ok=True)
+    atomic_json(directory/'health.json',doc)
+    return True
 
 
 def _event_key(issue):
@@ -139,6 +165,10 @@ def monitor_cycle(folder,root=None,*,now=None,notify=False,sender=None):
         events=events[-1000:],last_notice=last_notice))
     value['notification_enabled']=bool(notify)
     value['recent_events']=events[-20:]
+    try:
+        value['health_published']=_publish_health(root,folder,value['health'])
+    except (OSError,ValueError,RuntimeError):
+        value['health_published']=False
     try:
         from .signal_dashboard import write_dashboard
         write_dashboard(folder,value)

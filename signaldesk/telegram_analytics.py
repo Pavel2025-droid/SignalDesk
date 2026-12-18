@@ -82,6 +82,8 @@ def _schema(db):
       status TEXT NOT NULL,message_id INTEGER,ids_json TEXT NOT NULL,identity_hash TEXT NOT NULL,
       request_at REAL,acknowledged_at REAL,http_seconds REAL);
     CREATE INDEX IF NOT EXISTS attempt_status ON attempts(status,ledger_rowid);
+    CREATE TABLE IF NOT EXISTS attempt_categories(
+      batch TEXT PRIMARY KEY,category TEXT NOT NULL,evidence TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS attempt_forecasts(
       batch TEXT NOT NULL,prediction_id INTEGER NOT NULL,asset TEXT NOT NULL,model_version TEXT NOT NULL,
       created REAL NOT NULL,due REAL NOT NULL,status TEXT NOT NULL,PRIMARY KEY(batch,prediction_id));
@@ -192,6 +194,43 @@ def _ack_latency(formed,receipt,timing):
     return ack-formed if _number(ack) and _number(formed) and ack>=formed else None
 
 
+def _category(ledger,batch,created,ids):
+    """Classify message intent by durable bindings, never infer a forecast from text."""
+    if ids:return 'forecast','LINKED_PREDICTION_IDS_NOT_VERIFIED_OUTCOMES'
+    exists=ledger.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='urgent_forecast_minutes'").fetchone()
+    if exists:
+        row=ledger.execute('SELECT minute,bar_minute,claimed FROM urgent_forecast_minutes WHERE minute=? AND batch=?',
+                           (int(created//60),batch)).fetchone()
+        if (row and type(row[0]) is int and type(row[1]) is int
+                and row[0]==int(created//60) and 0<=row[1]<=row[0]*60 and row[1]%60==0
+                and _number(row[2]) and created<=row[2]<=created+10):
+            return 'emergency_observation','DURABLE_URGENT_RESERVATION_WITHOUT_PREDICTION_IDS'
+    return 'unknown','NO_DIRECTIONAL_OR_URGENT_BINDING'
+
+
+def _categorize(db,ledger,batch,created,ids):
+    category,evidence=_category(ledger,batch,created,ids)
+    db.execute('INSERT OR REPLACE INTO attempt_categories VALUES (?,?,?)',(batch,category,evidence))
+
+
+def _message_inventory(db,ledger,now,batch_size,budget):
+    # Older audit databases retain their outcomes unchanged. Category migration
+    # progresses in bounded batches and reports the still-unclassified denominator.
+    with db:
+        rows=db.execute('''SELECT a.batch,a.created,a.ids_json FROM attempts a
+            LEFT JOIN attempt_categories c ON c.batch=a.batch WHERE c.batch IS NULL
+            ORDER BY a.ledger_rowid LIMIT ?''',(batch_size,)).fetchall()
+        for batch,created,ids in rows:
+            budget.check();_categorize(db,ledger,batch,created,_ids(ids))
+        service=None
+        if ledger.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='notice_dispatch'").fetchone():
+            n=ledger.execute('''SELECT COUNT(*) FROM notice_dispatch
+                WHERE status='SENT' AND message_id>0 AND sent_at>=? AND sent_at<=?''',
+                (now-86400,now)).fetchone()[0]
+            service=dict(acknowledged=n,scope='notice_dispatch_all_sources_not_attributed_to_this_analysis')
+        _put(db,'service_dispatch_24h',dict(as_of=now,value=service))
+
+
 def _copy_attempt(db,ledger,source,row,key,now,budget):
     rid,batch,created,status,message_id,packed_ids=row
     if not isinstance(batch,str) or not 0<len(batch)<=200 or not _number(created) or created<0:raise ValueError('INVALID_DELIVERY_IDENTITY')
@@ -206,6 +245,7 @@ def _copy_attempt(db,ledger,source,row,key,now,budget):
           ids_json=excluded.ids_json,identity_hash=excluded.identity_hash,request_at=excluded.request_at,
           acknowledged_at=excluded.acknowledged_at,http_seconds=excluded.http_seconds''',
           (rid,batch,created,status,message_id,_packed(ids),signature,*timing))
+        _categorize(db,ledger,batch,created,ids)
         if previous and previous[0]=='SENDING':db.execute('DELETE FROM attempt_forecasts WHERE batch=?',(batch,))
         for pid in ids:
             budget.check()
@@ -373,6 +413,18 @@ def build_metrics(db,key,now,budget):
     counts=dict(db.execute('SELECT status,COUNT(*) FROM records GROUP BY status').fetchall())
     reasons=dict(db.execute("SELECT reason,COUNT(*) FROM records WHERE status!='RESOLVED' GROUP BY reason").fetchall())
     attempts=dict(db.execute('SELECT status,COUNT(*) FROM attempts GROUP BY status').fetchall())
+    # One accepted message may carry zero, one or several forecast IDs.
+    # Only the records table supplies directional forecast statistics.
+    notices=db.execute("SELECT COUNT(*) FROM attempts WHERE status='SENT' AND ids_json='[]' "
+                       "AND created>=? AND created<=?",(now-86400,now)).fetchone()[0]
+    categories=dict(db.execute('''SELECT COALESCE(c.category,'unknown'),COUNT(*) FROM attempts a
+        LEFT JOIN attempt_categories c ON c.batch=a.batch
+        WHERE a.status='SENT' AND a.created>=? AND a.created<=? GROUP BY 1''',(now-86400,now)))
+    inventory={name:categories.get(name,0) for name in ('forecast','emergency_observation','unknown')}
+    inventory.update(acknowledged=sum(categories.values()),scope='this_source_acknowledged_messages',
+                     counts_are_messages_not_forecasts=True)
+    service=_meta(db,'service_dispatch_24h',{})
+    service=service.get('value') if service.get('as_of')==now else None
     unique=db.execute('SELECT COUNT(*) FROM (SELECT DISTINCT source_key,prediction_id FROM records)').fetchone()[0]
     recent_signals=[]
     for r in db.execute('SELECT id,prediction_id,telegram_message_id,asset,model_version,created,due,status,reason,outcome_json,ack_latency,identity_json FROM records ORDER BY created DESC,id DESC LIMIT 20'):
@@ -384,7 +436,9 @@ def build_metrics(db,key,now,budget):
     return dict(version=VERSION,source_key=key,source_identity=_meta(db,'identity')['source'],as_of=now,account_profit=False,eligible_for_live=False,
                 source_scope='acknowledged_SENT_message_forecasts_not_shadow_or_account_trades',windows=windows,
                 equity_curve=windows['7d']['equity_curve'],recent_signals=recent_signals,pair_hours=pair_hours,pair_hours_truncated=len(groups)>1000,
-                delivery_attempts=attempts,coverage=dict(total=sum(counts.values()),status_counts=counts,reason_counts=reasons,
+                delivery_attempts=attempts,sent_without_prediction_24h=notices,
+                message_categories_24h=inventory,service_dispatch_24h=service,
+                coverage=dict(total=sum(counts.values()),status_counts=counts,reason_counts=reasons,
                     unique_forecasts=unique,duplicate_deliveries=sum(counts.values())-unique,mature_pending=mature_pending),
                 guards=guards,pause_policy=dict(min_samples=MIN_SAMPLE,window=ROLLING_WINDOW,max_drawdown_units=MAX_DRAWDOWN,
                     automatic_resume=False,manual_reset_does_not_override_decision_gate=True),
@@ -403,7 +457,15 @@ def render_report(status,metrics):
     for name,row in metrics['windows'].items():
         lines.append(f"| {name} | {row['n']} | {row['wins']} / {row['losses']} / {row['ties']} | {row['pending']} | {row['rejected']} | {fmt(row['unit_ev'])} | {fmt(row['profit_factor'])} | {fmt(row['max_drawdown'])} |")
     latency=metrics['windows']['7d']['latency']
-    lines+=['',f"Задержка до подтверждения Telegram: n={latency['n']}, p50={fmt(latency['p50'])} с, p95={fmt(latency['p95'])} с. Это верхняя оценка времени приёма API, не появления на телефоне.",
+    inventory=metrics.get('message_categories_24h',{})
+    service=metrics.get('service_dispatch_24h')
+    lines+=['','Сообщения этого источника за 24 часа: '
+            f"с ID прогноза — {inventory.get('forecast','н/д')}; наблюдения о скачке — {inventory.get('emergency_observation','н/д')}; "
+            f"неустановленный тип — {inventory.get('unknown','н/д')}.",
+            'Сообщение с ID прогноза не равнозначно проверенному исходу или брокерской сделке.',
+            ('Служебные объявления бота по всем источникам отдельно: '+str(service['acknowledged'])+'. Они не включены в прогнозы.'
+             if service else 'Служебные объявления: отдельный журнал недоступен; число не принимается за ноль.'),
+            '',f"Задержка до подтверждения Telegram: n={latency['n']}, p50={fmt(latency['p50'])} с, p95={fmt(latency['p95'])} с. Это верхняя оценка времени приёма API, не появления на телефоне.",
             'WIN = фактическая выплата / 100, LOSS = −1, TIE = 0. Единичная доходность и просадка не являются долларами или балансом счёта.',
             'Одновременные экспирации сложены в один блок. Дополнительные издержки неизвестны и не вычитались.',
             'Отрицательное среднее или просадка после достаточной выборки, а также зрелые неизвестные исходы защёлкивают паузу в своём инструменте/версии.',
@@ -473,6 +535,7 @@ def run_cycle(folder,*,root=None,now=None,batch_size=256,budget_seconds=10):
                 with db:_put(db,'cursor',row[0])
         pending=db.execute("SELECT id FROM records WHERE status='PENDING' AND due+7<=? ORDER BY due,id LIMIT ?",(now,batch_size)).fetchall()
         for (record_id,) in pending:_resolve(db,ledger,source,record_id,key,now,budget)
+        _message_inventory(db,ledger,now,batch_size,budget)
         budget.check();metrics=build_metrics(db,key,now,budget);budget.check()
         remaining=max_id>_meta(db,'cursor',0) or metrics['coverage']['mature_pending']>0
         status.update(state='partial' if remaining else 'ready',cursor_id=_meta(db,'cursor',0),source_max_id=max_id,
