@@ -480,15 +480,16 @@ def main(argv=None):
             if args.once:
                 return 0 if latest['state'] != 'unavailable' else 1
             pause_until = min(end, time.monotonic() + CYCLE_INTERVAL)
-            if (latest['state'] in ('trained','collecting','waiting') and time.monotonic()>=next_frames
-                    and not stop.exists() and end-time.monotonic()>7):
+            from . import candle_learning
+            if (time.monotonic()>=next_frames
+                    and not stop.exists() and end-time.monotonic()>candle_learning.BUDGET_SECONDS+1):
                 # This job has a separate budget, uses the inter-cycle pause only
                 # and must never invalidate a successfully published primary model.
-                from . import candle_learning
-                next_frames = time.monotonic() + candle_learning.INTERVAL
+                next_frames = time.monotonic() + candle_learning.POLL_INTERVAL
                 try:
                     candle_learning.refresh(folder)
-                except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, ArithmeticError, RuntimeError):
+                except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, ArithmeticError, RuntimeError) as exc:
+                    print(f"Candle report refresh failed: {type(exc).__name__}", file=sys.stderr, flush=True)
                     next_frames = time.monotonic() + 180
             while not stop.exists() and time.monotonic() < pause_until:
                 time.sleep(max(0.0, min(.2, pause_until - time.monotonic())))

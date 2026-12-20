@@ -111,7 +111,7 @@ def recent_table(value):
 
 
 def _training(folder, stamp):
-    """Display only a recent matching session, with numeric fields allowlisted."""
+    """Read independent results and attempts without freshening an older fit."""
     if stamp is None:
         return None
     path=folder/'learning/candles.json'
@@ -125,23 +125,92 @@ def _training(folder, stamp):
                 or d.get('eligible_for_live') is not False or d.get('trading_enabled') is not False
                 or not health.fresh(d.get('as_of'),stamp,1200)):
             return None
+        version=d.get('format_version')
+        if version is not None and (type(version) is not int or version not in (1,2)):
+            return None
+        independent=version==2
+        source_available=d.get('source_available') is not False
+        if independent:
+            identity=health.obj(d.get('source_identity'))
+            for name,source in (('analysis',folder/'analysis.sqlite3'),
+                                ('evaluation',folder/'shadow/evaluation.sqlite3')):
+                try:
+                    stat=source.stat()
+                except OSError:
+                    if not source_available:
+                        continue
+                    raise
+                if source.resolve()!=source or not source.is_file() or stat.st_nlink!=1:
+                    return None
+                if identity.get(name)!=dict(device=stat.st_dev,inode=stat.st_ino):
+                    return None
+        runs=health.obj(d.get('runs')) if source_available else {}
+        attempts=health.obj(d.get('attempts'))
+        states={'not_attempted':'ещё не запускалась', 'trained':'обучение завершено',
+                'waiting':'ожидание данных', 'timeout':'превышен лимит времени',
+                'error':'ошибка проверки или расчёта', 'stopped':'остановлена'}
+        reasons={'MIN_ROWS':'меньше 500 примеров', 'MIN_TIMES':'меньше 30 разных минут',
+                 'MIN_TRAINING_ROWS':'мало примеров в обучении',
+                 'MIN_CONTROL_ROWS':'мало примеров в контроле',
+                 'MIN_TRAINING_TIMES':'мало минут в обучении',
+                 'MIN_TRAINING_CLASS':'мало исходов каждого класса в обучении',
+                 'CONTROL_CLASSES':'в контроле нужны оба класса'}
+        errors={'CANDLE_BUDGET_EXCEEDED':'превышен лимит времени',
+                'CANDLE_STOP_REQUESTED':'остановлена', 'CANDLE_DATA_INVALID':'ошибка проверки данных',
+                'CANDLE_SOURCE_UNAVAILABLE':'источник данных недоступен'}
         result={}
         for key in ('120_60','120_120','300_60','300_300'):
-            r=d['runs'][key]
-            if key!=f"{r['period']}_{r['horizon']}" or r['state'] not in ('waiting','trained'):
-                return None
-            if (health.count(r['n']) is None or health.count(r['times']) is None or r['times']>r['n']
-                    or r['minimum_rows']!=500 or r['minimum_times']!=30):
-                return None
-            if r['state']=='waiting':
-                result[key]=f"Для обучения собрано {r['n']} примеров, {r['times']} мин входа."
-            else:
-                if (health.count(r['control']) is None or not 100<=r['control']<r['n']
-                        or any(not _number(r[k]) or not 0<=r[k]<=1 for k in ('brier','constant_brier'))):
-                    return None
-                result[key]=(f"Контроль · {r['control']} исходов. Brier {r['brier']:.5f}, "
-                             f"базовая частота {r['constant_brier']:.5f}.")
-        return result
+            r=health.obj(runs.get(key))
+            attempt=health.obj(attempts.get(key))
+            state=attempt.get('state')
+            attempt_at=attempt.get('attempted_at')
+            if (not isinstance(state,str) or state not in states or (state!='not_attempted'
+                    and (not _number(attempt_at) or not 0<=attempt_at<=stamp))):
+                state=None
+            text=None
+            try:
+                as_of=r.get('as_of') if independent else d['as_of']
+                if (key!=f"{r['period']}_{r['horizon']}" or r['state'] not in ('waiting','trained')
+                        or health.count(r['n']) is None or health.count(r['times']) is None
+                        or r['times']>r['n'] or r['minimum_rows']!=500 or r['minimum_times']!=30
+                        or not _number(as_of) or not 0<=as_of<=stamp):
+                    raise ValueError('Invalid candle result')
+                if r['state']=='waiting':
+                    text=f"Для обучения собрано {r['n']} примеров, {r['times']} мин входа."
+                    codes=r.get('reason_codes')
+                    labels=[reasons[c] for c in codes if isinstance(c,str) and c in reasons] if isinstance(codes,list) else []
+                    if labels:
+                        text+=' Ожидание: '+', '.join(labels)+'.'
+                else:
+                    if (health.count(r['control']) is None or not 100<=r['control']<r['n']
+                            or any(not _number(r[k]) or not 0<=r[k]<=1 for k in ('brier','constant_brier'))):
+                        raise ValueError('Invalid candle scores')
+                    text=(f"Контроль · {r['control']} исходов. Brier {r['brier']:.5f}, "
+                          f"базовая частота {r['constant_brier']:.5f}.")
+                if independent:
+                    date=datetime.fromtimestamp(as_of,timezone.utc).strftime('%d.%m %H:%M UTC')
+                    text+=f' Время результата: {date}.'
+                    limit=r.get('sample_limit',r.get('limit'))
+                    if type(limit) is int and limit in (2400,6000):
+                        text+=f' Ограничение выборки: {limit}.'
+                    if not health.fresh(as_of,stamp,1200):
+                        text='Устаревший результат. '+text
+                    elif state in ('timeout','error','stopped'):
+                        text='Сохранён предыдущий результат. '+text
+            except (ValueError,TypeError,KeyError,OverflowError,OSError):
+                text=None
+            if independent:
+                text=text or ('Проверенного результата пока нет.' if source_available
+                             else 'Источник данных недоступен. Результат не подтверждён.')
+                error=attempt.get('error_code')
+                status=errors.get(error) if state in ('timeout','error','stopped') and isinstance(error,str) else None
+                text+=' Последняя попытка: '+(status or states.get(state,'нет проверенных данных'))+'.'
+                if state!='not_attempted' and state is not None:
+                    date=datetime.fromtimestamp(attempt_at,timezone.utc).strftime('%d.%m %H:%M UTC')
+                    text+=f' Время попытки: {date}.'
+            if text:
+                result[key]=text
+        return result or None
     except (OSError,ValueError,TypeError,AttributeError,RuntimeError,KeyError,OverflowError):
         return None
 
@@ -149,16 +218,28 @@ def _training(folder, stamp):
 def frame_panel(learning):
     f=learning.get('forward')
     c=learning.get('capture')
-    if f is None and not c:
+    training=health.obj(learning.get('frame_training'))
+    if f is None and not c and not training:
         return ''
     out=['<section><h2>Сравнение свечей · последние 24 часа</h2>']
     if c:
         out.append('<p>'+escape(health.frame_lines({'capture':c})[0])+'</p>')
     if not f:
-        return ''.join(out)+'<p>Ожидание свежего отчёта.</p></section>'
+        out.append('<p>Ожидание свежего отчёта сравнения.</p>')
+        if training:
+            out.append('<div class="frames">')
+            for key in ('120_60','120_120','300_60','300_300'):
+                text=training.get(key)
+                if not isinstance(text,str):
+                    continue
+                bar,horizon=[int(x)//60 for x in key.split('_')]
+                out.append(f'<article><b>Свеча {bar} мин</b><span>Срок {horizon} мин</span>'
+                           '<div class="sub">'+escape(text)+'</div></article>')
+            out.append('</div><p class="note">Обучение остаётся диагностикой SHADOW. '
+                       'Модели не управляют сигналами и сделками.</p>')
+        return ''.join(out)+'</section>'
     out.append('<p class="note">Направление SMA 3/10 по закрытым свечам. Минутные свечи '
                'проверяются на тех же входах и на том же сроке прогноза.</p><div class="frames">')
-    training=learning.get('frame_training') or {}
     for key in ('120_60','120_120','300_60','300_300'):
         r=f['candles'][key]
         n=r['n']
@@ -173,7 +254,7 @@ def frame_panel(learning):
         else:
             out.append('<p>Нет закрытых прогнозов без ничьих.</p>')
         out.append(f"<div class='sub'>Минут входа {r['minutes']} · Ожидают {r['pending']} · Ничьи {r['ties']}</div>")
-        if training:
+        if isinstance(training.get(key),str):
             out.append('<div class="sub">'+escape(training[key])+'</div>')
         out.append(f"<details><summary>Пропуски и исключения · {r['unavailable']+r['abstain']+r['rejected']}</summary>"
                    f"<small>Мало истории {r['unavailable']} · Нет направления {r['abstain']} · Исключено {r['rejected']}</small>"

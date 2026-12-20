@@ -72,7 +72,8 @@ class TimeframeTrainingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cl.examples(db,300,300,now,'wrong session',lambda:None)
         with patch.object(cl.time,'time',return_value=now):
-            cl.refresh(folder)
+            for _ in shadow_frames.PAIRS:
+                cl.refresh(folder)
         r=json.loads((folder/'learning/candles.json').read_text(encoding='utf-8'))
         self.assertEqual(len(r['runs']),4)
         self.assertTrue(all(v['state']=='waiting' and v['n']==1 for v in r['runs'].values()))

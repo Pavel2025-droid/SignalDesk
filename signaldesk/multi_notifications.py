@@ -12,6 +12,7 @@ from .delivery_limits import MultiPairLimiter
 from .price_spikes import detect_spike, detect_live_spike
 from .signal_selection import is_currency_pair, rank_candidates
 from .adaptive_spikes import AdaptiveSpikeDetector
+from . import candle2_observations as candle2
 
 
 class MultiDispatcher:
@@ -21,6 +22,7 @@ class MultiDispatcher:
         self.migrated = set()
         self.adaptive_spikes = AdaptiveSpikeDetector()
         self.current_source = None
+        self.candle2_limiter = None
 
     def _migrate(self, db, source, now):
         if source in self.migrated:
@@ -69,10 +71,23 @@ class MultiDispatcher:
                 return closed
         return None
 
+    def _candle2_enabled(self):
+        return self.o.require_validation and (self.o.store.folder/'candle2_observations.enabled').is_file()
+
+    def _urgent_spike(self, db, asset, now, market):
+        if not self._candle2_enabled():
+            return self._spike(db,asset,now)
+        if not market or not 0<=now-market[3]<=candle2.PAYOUT_MAX_AGE:
+            return None
+        return candle2.detect(db,asset,now)
+
     def _urgent(self, db, now, active):
         candidates = []
         minute = int(now//60)
-        if self.o.store.db.execute('SELECT 1 FROM urgent_forecast_minutes WHERE minute=?', (minute,)).fetchone():
+        two_minutes = self._candle2_enabled()
+        if two_minutes and self.candle2_limiter is None:
+            self.candle2_limiter = candle2.ObservationLimiter(self.o.store.db)
+        if not two_minutes and self.o.store.db.execute('SELECT 1 FROM urgent_forecast_minutes WHERE minute=?', (minute,)).fetchone():
             return None
         banned = set(self.o.policy.state.get('banned', ()))
         try:
@@ -80,10 +95,15 @@ class MultiDispatcher:
         except Exception:
             return None
         for (asset,) in rows:
-            if asset in banned or not self._market(db, asset, now):
+            market = None if asset in banned else self._market(db, asset, now)
+            if not market:
                 continue
-            spike = self._spike(db, asset, now)
+            spike = self._urgent_spike(db, asset, now, market)
             if spike:
+                if two_minutes:
+                    if self.candle2_limiter.available(asset,spike['minute'],now):
+                        candidates.append((False,-spike['ratio'],asset,spike))
+                    continue
                 if self.o.store.db.execute('SELECT 1 FROM urgent_forecast_bars WHERE asset=? AND bar_minute=?',
                         (asset,spike['minute'])).fetchone():
                     continue
@@ -131,12 +151,14 @@ class MultiDispatcher:
             if urgent:
                 asset, original_spike = urgent
                 market = self._market(db,asset,now)
-                spike = self._spike(db,asset,now)
-                if not market or not spike or spike['minute']!=original_spike['minute']:
+                spike = self._urgent_spike(db,asset,now,market)
+                if (not market or not spike or spike['minute']!=original_spike['minute']
+                        or spike.get('candle2')!=original_spike.get('candle2')
+                        or (spike.get('candle2') and spike['direction']!=original_spike['direction'])):
                     return 0
                 signals = [s for s in signals if s.asset==asset]
                 urgent = asset, spike
-                if asset not in active:
+                if asset not in active and not spike.get('candle2'):
                     stats = next((v for v in rank_candidates(db,now,min_samples=1) if v['asset']==asset), {})
                     active[asset] = dict(stats,asset=asset,current_payout=market[0],phase='urgent',
                         wins=stats.get('wins',0),n=stats.get('n',0),hit_rate=stats.get('hit_rate'))
@@ -161,7 +183,9 @@ class MultiDispatcher:
         if not self._intent(key,source,signals):
             return 0
         reserved_at = o.clock()
-        if urgent:
+        if urgent and urgent[1].get('candle2'):
+            allowed = ([urgent[0]] if self.candle2_limiter.reserve(urgent[0],urgent[1]['minute'],reserved_at) else [])
+        elif urgent:
             allowed = ([urgent[0]] if self.limiter.reserve_urgent(key,urgent[0],urgent[1]['minute'],reserved_at,
                 forming=bool(urgent[1].get('forming'))) else [])
         else:
@@ -212,12 +236,16 @@ class MultiDispatcher:
                 signals = approved
             if urgent:
                 market = self._market(db,urgent[0],now)
-                spike = self._spike(db,urgent[0],now)
-                if not market or not spike or spike['minute']!=urgent[1]['minute']:
+                spike = self._urgent_spike(db,urgent[0],now,market)
+                if (not market or not spike or spike['minute']!=urgent[1]['minute']
+                        or spike.get('candle2')!=urgent[1].get('candle2')
+                        or (spike.get('candle2') and spike['direction']!=urgent[1]['direction'])):
                     signals = []
                     urgent = None
                 elif signals:
                     spikes[urgent[0]] = spike
+                elif spike.get('candle2'):
+                    text = candle2.message(tg.asset_label(urgent[0]),spike,market[0],now)
                 else:
                     text = (f'{tg.asset_label(urgent[0])} {spike["marker"]} · скачок свечи'
                             f'\nВыплата {market[0]:g}% · размах {spike["range"]:.3f}'
@@ -240,10 +268,12 @@ class MultiDispatcher:
             # Recheck their stream and candle after durable claims as well.
             db.execute('BEGIN')
             try:
-                current_spike = self._spike(db,urgent[0],request_at)
                 market_snapshot = self._market(db,urgent[0],request_at)
+                current_spike = self._urgent_spike(db,urgent[0],request_at,market_snapshot)
                 urgent_ready = bool(market_snapshot and current_spike
-                    and current_spike['minute']==urgent[1]['minute'])
+                    and current_spike['minute']==urgent[1]['minute']
+                    and current_spike.get('candle2')==urgent[1].get('candle2')
+                    and (not current_spike.get('candle2') or current_spike['direction']==urgent[1]['direction']))
             finally:
                 db.rollback()
             actual_request_at = o.clock()
@@ -266,6 +296,11 @@ class MultiDispatcher:
             self._settle(attempts,'rejected')
             o.store.mark(key,'SKIPPED','LATE_BEFORE_REQUEST')
             return 0
+        if urgent and urgent[1].get('candle2'):
+            if request_at>=current_spike['end'] or request_at-market_snapshot[3]>candle2.PAYOUT_MAX_AGE:
+                o.store.mark(key,'SKIPPED','CANDLE2_EXPIRED')
+                return 0
+            text = candle2.message(tg.asset_label(urgent[0]),current_spike,market_snapshot[0],request_at)
         o.next_send = request_at+1.1
         http_started = o.http_monotonic()
         try:
@@ -311,7 +346,7 @@ class MultiDispatcher:
             o.store.claim(source,high,[],o.clock())
             sent = 0
             if urgent:
-                urgent_signals = [s for s in all_signals if s.asset==urgent[0]]
+                urgent_signals = ([] if urgent[1].get('candle2') else [s for s in all_signals if s.asset==urgent[0]])
                 sent += self._send(db,source,urgent_signals,urgent=urgent)
             # Initial/replacement announcements unlock normal slots immediately.
             o.dispatch_notices(o.refresh_policy(db,source,o.clock()))
