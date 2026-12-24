@@ -548,7 +548,8 @@ def main(argv=None):
     parser.add_argument('--once', action='store_true')
     args = parser.parse_args(argv)
     from .telegram_setup import load_config, load_token
-    from .telegram_notify import TelegramClient, data_folder
+    from .telegram_notify import TelegramClient
+    from .data_paths import data_folder
     # Runtime output follows DataRoot.  On Linux the existing pairing config is
     # separately kept in XDG_CONFIG_HOME, just as in telegram_notify's launcher.
     root = Path(args.root or data_folder()).resolve()

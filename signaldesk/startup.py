@@ -12,7 +12,7 @@ import time
 
 from .atomic_status import atomic_json
 from .instance import InstanceLock
-from .telegram_notify import data_folder
+from .data_paths import data_folder
 
 CONFIG='startup_config.json'
 

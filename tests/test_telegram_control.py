@@ -464,7 +464,7 @@ class TelegramControlTests(unittest.TestCase):
         with patch('signaldesk.telegram_setup.load_config', return_value=config) as load, \
                 patch('signaldesk.telegram_setup.load_token', return_value='not-a-real-token'), \
                 patch('signaldesk.telegram_notify.TelegramClient', return_value=self.client), \
-                patch('signaldesk.telegram_notify.data_folder', return_value=runtime):
+                patch('signaldesk.data_paths.data_folder', return_value=runtime):
             code = control.main(['--folder', str(self.folder), '--once'])
         self.assertEqual(code, 0)
         load.assert_called_once_with()

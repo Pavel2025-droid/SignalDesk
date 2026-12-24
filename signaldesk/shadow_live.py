@@ -21,7 +21,7 @@ import time
 
 from . import learning_data, learning_model, model_validation, shadow_forward, shadow_frames
 from .atomic_status import atomic_json
-from .learning_worker import _load_artifact
+from .model_artifacts import load_artifact as _load_artifact
 
 VERSION = 'live_shadow_receipt_v1'
 POLICY_MIN_PAYOUT = 92.0

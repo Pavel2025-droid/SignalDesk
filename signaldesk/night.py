@@ -1069,7 +1069,7 @@ def main():
     if args.reset_risk and not args.allow_demo_orders:
         parser.error('A separate risk reset requires explicitly authorized DEMO order mode')
     if args.receipt_path is None:
-        from .telegram_notify import data_folder
+        from .data_paths import data_folder
         args.receipt_path = data_folder()/'telegram'/'delivery.sqlite3'
     if args.base_stake is not None and not args.progressive:
         parser.error('An explicit profile base requires --progressive')
@@ -1087,7 +1087,7 @@ def main():
         parser.error('Report delivery grace period must be within 15 minutes of the deadline')
     execution_lock=None
     if args.allow_demo_orders:
-        from .telegram_notify import data_folder
+        from .data_paths import data_folder
         account_folder=data_folder();account_folder.mkdir(parents=True,exist_ok=True)
         execution_lock=InstanceLock(account_folder/'demo_execution.lock')
         if not execution_lock.acquire():

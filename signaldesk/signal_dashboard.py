@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from . import health
-from .night_report import _atomic_write
+from .atomic_files import atomic_write_text as _atomic_write
 
 COLORS = ('#2563eb', '#059669', '#9333ea', '#d97706', '#db2777', '#0891b2', '#64748b')
 

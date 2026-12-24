@@ -14,8 +14,9 @@ from signaldesk import __version__
 ROOT_FILES = (
     'INSTALL.cmd', 'install.ps1', 'START_WINDOWS.bat', 'run.py', 'requirements.txt',
     'README.md', 'CHANGELOG.md',
+    'docs/README.md', 'docs/ARCHITECTURE.md',
     'docs/archive/README_2_3_ORIGINAL.md', 'docs/archive/RECHECK_2_3.md',
-    'ERROR_CODES.md', 'TEST_RESULTS.md', 'build_release.py',
+    'ERROR_CODES.md', 'TEST_RESULTS.md', 'AI_WORKFLOW_RU.md', 'build_release.py',
     'SETUP_TELEGRAM.cmd', 'START_TELEGRAM.cmd', 'STOP_TELEGRAM.cmd', 'TELEGRAM_RU.md',
     'NEWS_CALENDAR_RU.md',
     'CONTINUOUS_ANALYSIS_RU.md', 'STRATEGY_BREAKOUT_REVIEW_RU.md',

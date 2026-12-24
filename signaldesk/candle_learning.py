@@ -15,7 +15,7 @@ import time
 from . import learning_data, learning_model as lm, shadow_frames as frames
 from .atomic_status import atomic_json
 from .instance import InstanceLock
-from .night_report import _atomic_write
+from .atomic_files import atomic_write_text as _atomic_write
 
 VERSION = 'paper_candle_training_v1'
 LIMIT = 6000

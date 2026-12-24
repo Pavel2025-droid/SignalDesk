@@ -10,7 +10,8 @@ import sqlite3
 import time
 
 from .instance import InstanceLock
-from .telegram_notify import data_folder, resolve_source
+from .data_paths import data_folder
+from .telegram_notify import resolve_source
 
 
 def atomic_write(path, text):

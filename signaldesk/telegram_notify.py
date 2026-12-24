@@ -13,7 +13,6 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import re
 import sqlite3
@@ -22,6 +21,7 @@ import urllib.error
 import urllib.request
 
 from .instance import InstanceLock
+from .data_paths import data_folder
 
 MOSCOW = timezone(timedelta(hours=3))
 MODEL = 'sma3_10_frozen'
@@ -200,12 +200,6 @@ class TelegramClient:
             return body['result']
         except (ValueError, KeyError, TypeError):
             raise TelegramError('TELEGRAM_RESPONSE_INVALID', uncertain=True) from None
-
-
-def data_folder():
-    if os.name == 'nt':
-        return Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData' / 'Local')) / 'SignalDesk2_3'
-    return Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local' / 'share')) / 'SignalDesk2_3'
 
 
 def resolve_source(folder=None):

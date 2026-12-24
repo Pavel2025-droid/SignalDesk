@@ -14,7 +14,7 @@ from .execution_status import snapshot as execution_snapshot
 from .atomic_status import atomic_json
 from .signal_receipts import source_key
 from .instance import InstanceLock
-from .telegram_notify import data_folder
+from .data_paths import data_folder
 
 MAX_JSON=2_000_000
 STALE_SECONDS={'quotes':60,'telegram':90,'calendar':180,'learning':180,'archive':180,'evaluation':90,'capture':150}

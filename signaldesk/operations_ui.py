@@ -9,7 +9,7 @@ from tkinter.scrolledtext import ScrolledText
 
 from . import health
 from .operations import _read,snapshot
-from .telegram_notify import data_folder
+from .data_paths import data_folder
 
 LABELS={'quotes':'Котировки','telegram':'Telegram','calendar':'Календарь',
         'learning':'Обучение','archive':'Архивный аудит','evaluation':'Проверка прогнозов','capture':'Запись до исхода',

@@ -19,7 +19,8 @@ import uuid
 
 CRITICAL_FILES=('night.py','model_validation.py','decision_quality.py','signal_receipts.py',
                 'signal_selection.py','execution_guard.py','staking.py','live.py',
-                'subscription_schedule.py','runtime_provenance.py')
+                'subscription_schedule.py','runtime_provenance.py',
+                'data_paths.py','atomic_files.py','model_artifacts.py')
 
 
 def loaded_code_hash(function):

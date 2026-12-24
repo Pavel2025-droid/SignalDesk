@@ -21,7 +21,7 @@ from .atomic_status import atomic_json
 from .instance import InstanceLock
 from .label_coverage import NATURAL_FIELDS, classify_reason, inspect_database
 from .model_validation import MODEL, MODEL_VERSION, PARAMETERS_HASH, REPLAY_RULE_VERSION, number
-from .night_report import _atomic_write
+from .atomic_files import atomic_write_text as _atomic_write
 
 
 VERSION = 'resumable_forecast_archive_audit_v1'

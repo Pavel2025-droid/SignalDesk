@@ -17,7 +17,8 @@ import time
 
 from .atomic_status import atomic_json
 from .instance import InstanceLock
-from .night_report import _atomic_write, build_report, open_readonly
+from .atomic_files import atomic_write_text as _atomic_write
+from .night_report import build_report, open_readonly
 
 REQUEST='final_report_request.json'
 STATUS='final_report_status.json'

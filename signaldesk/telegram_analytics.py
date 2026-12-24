@@ -16,9 +16,9 @@ import time
 
 from .atomic_status import atomic_json
 from .instance import InstanceLock
-from .night_report import _atomic_write
+from .atomic_files import atomic_write_text as _atomic_write
 from .signal_receipts import MODEL, RULE_VERSION, decision_approved, source_key
-from .telegram_notify import data_folder
+from .data_paths import data_folder
 
 VERSION='acknowledged_telegram_analytics_v1'
 STOP='stop.request'

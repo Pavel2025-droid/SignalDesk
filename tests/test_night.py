@@ -1303,7 +1303,7 @@ class NightExternalExecutionTests(unittest.TestCase):
         argv=['night','--har','unused','--folder',str(self.root/'execution-cli'),'--deadline','3000',
               '--execution-source',str(self.path),'--allow-demo-orders']
         with patch('sys.argv',argv),patch('signaldesk.night.time.time',return_value=1000), \
-             patch('signaldesk.telegram_notify.data_folder',return_value=shared), \
+             patch('signaldesk.data_paths.data_folder',return_value=shared), \
              patch('signaldesk.night.InstanceLock',return_value=lock) as make_lock, \
              patch('signaldesk.night.NightSession') as constructor,redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as stopped:main()

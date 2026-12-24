@@ -19,7 +19,7 @@ import time
 
 from .instance import InstanceLock
 from .atomic_status import atomic_json
-from .telegram_notify import data_folder
+from .data_paths import data_folder
 
 
 def inspect_windows_process(pid):

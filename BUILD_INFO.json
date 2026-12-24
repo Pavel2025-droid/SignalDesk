@@ -1,14 +1,14 @@
 {
-  "version": "3.0.2",
-  "built_at_utc": "2026-12-20T07:51:44.383810+00:00",
+  "version": "3.0.3",
+  "built_at_utc": "2026-12-24T10:30:14.210077+00:00",
   "format": "Git source snapshot",
   "platform": "Windows 10/11; Python 3.11+ with Tkinter",
   "file_manifest": "MANIFEST.sha256; tracked files except manifest itself",
   "verification_record": "TEST_RESULTS.md; scripts/check.py; runtime report attached separately",
-  "tests_run": 1388,
+  "tests_run": 1411,
   "tests_skipped": 1,
-  "test_seconds": 175.957,
-  "integration_base": "5761c47d4dba15e98c0bdf1a7a22f54a089bf287",
+  "test_seconds": 188.553,
+  "integration_base": "a15532d17e1234150422b75b1e350cd59c14704b",
   "preserved_local_features": [
     "candle2_observations",
     "multi_notifications"

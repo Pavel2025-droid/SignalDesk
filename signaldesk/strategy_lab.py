@@ -19,7 +19,7 @@ import time
 from .atomic_status import atomic_json
 from .instance import InstanceLock
 from .learning_data import _payout
-from .night_report import _atomic_write
+from .atomic_files import atomic_write_text as _atomic_write
 from .signal_receipts import source_key
 from .signal_selection import is_currency_pair
 

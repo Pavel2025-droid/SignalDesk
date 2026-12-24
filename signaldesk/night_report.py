@@ -12,14 +12,14 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 import math
-import os
 from pathlib import Path
 import re
 import sqlite3
 import statistics
 import sys
-import tempfile
 import time
+
+from .atomic_files import atomic_write_text as _atomic_write
 
 
 MOSCOW = timezone(timedelta(hours=3))
@@ -551,25 +551,6 @@ def build_report(db, now=None, status=None):
         return text+'\n\n'+note+render_report(report)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, StopIteration):
         return text
-
-
-def _atomic_write(path, content):
-    path = Path(path)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', newline='\n',
-                prefix='.' + path.name + '.', suffix='.tmp', dir=path.parent, delete=False) as stream:
-            temporary = Path(stream.name)
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 def main(argv=None):

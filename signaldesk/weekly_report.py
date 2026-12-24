@@ -19,7 +19,7 @@ import time
 from . import budget, sensitivity
 from .model_validation import (MODEL, MODEL_VERSION, PARAMETERS_HASH, REPLAY_RULE_VERSION,
                                number, replay_predictions)
-from .night_report import _atomic_write
+from .atomic_files import atomic_write_text as _atomic_write
 from .payout_history import load_events, payout_at
 
 DAY = 86400

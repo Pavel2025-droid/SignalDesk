@@ -21,7 +21,7 @@ import time
 from . import learning_data, learning_model, model_validation, shadow_forward, shadow_frames
 from .atomic_status import atomic_json
 from .instance import InstanceLock
-from .night_report import _atomic_write
+from .atomic_files import atomic_write_text as _atomic_write
 
 VERSION = 'sealed_live_shadow_evaluation_v1'
 SETTLEMENT_GRACE = 2
