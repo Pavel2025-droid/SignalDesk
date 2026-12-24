@@ -4,6 +4,7 @@ import json
 import math
 import sqlite3
 import unittest
+from unittest.mock import patch
 
 from signaldesk import learning_model,shadow_live as live,shadow_evaluation as evaluation
 import test_shadow_live as fixtures
@@ -29,7 +30,13 @@ class ShadowEvaluationTests(unittest.TestCase):
         self.assertEqual(result['captured'],1,result)
 
     def cycle(self,now=None,**kwargs):
-        return evaluation.run_cycle(self.folder,now=self.created+70 if now is None else now,**kwargs)
+        stamp=self.created+70 if now is None else now
+        if 'budget_seconds' in kwargs:
+            return evaluation.run_cycle(self.folder,now=stamp,**kwargs)
+        # Semantic fixtures check labels and reports, independently of host load.
+        # Explicit budget tests retain their real or advancing monotonic clock.
+        with patch.object(evaluation.time,'monotonic',return_value=1000.):
+            return evaluation.run_cycle(self.folder,now=stamp,**kwargs)
 
     def expiry(self,delta=.001,received_delay=.1,ts_offset=0):
         due=self.fixture.forecast['due']
@@ -206,12 +213,27 @@ class ShadowEvaluationTests(unittest.TestCase):
         self.db.execute('UPDATE asset_payout_events SET payout=80')
         self.db.commit()
         self.expiry()
-        self.cycle()
+        result=self.cycle()
+        self.assertEqual(result['state'],'ready',result)
         row=self.metrics()['windows']['1h']
         self.assertEqual(row['selected_n'],0)
         self.assertAlmostEqual(row['same_all_receipts']['sma_unit_ev'],.8)
         self.assertEqual(row['calibration']['n'],1)
         self.assertEqual(p['payout'],92)
+
+    def test_explicit_budget_still_cancels_a_delayed_source_open_without_metrics(self):
+        self.expiry()
+        clock=[10.]
+        readonly=evaluation._readonly
+        def delayed_open(*args,**kwargs):
+            clock[0]+=16.
+            return readonly(*args,**kwargs)
+        with patch.object(evaluation.time,'monotonic',side_effect=lambda:clock[0]), \
+                patch.object(evaluation,'_readonly',side_effect=delayed_open):
+            result=self.cycle(budget_seconds=15)
+        self.assertEqual(result['state'],'unavailable',result)
+        self.assertEqual(result['reason'],'SHADOW_EVALUATION_BUDGET_EXCEEDED')
+        self.assertFalse((self.folder/'shadow/metrics.json').exists())
 
 
 class DiagnosticMetricsTests(unittest.TestCase):
